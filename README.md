@@ -130,6 +130,8 @@ npm run build:extension
 
 ## 隐私与安全边界
 
+参见 [BoDesk 隐私政策](docs/privacy-policy.md)。
+
 BoDesk 在设计上遵循最小权限与本地优先原则，具体数据与网络边界如下（详版说明见 [extension/README.md](extension/README.md)）：
 
 - **本地存储**：扩展通过当前页面读取对应平台的求职信息。扩展保存的记录与备注留在浏览器本地。
