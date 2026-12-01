@@ -2,6 +2,7 @@ import {activityDateLabel, boardColumnLabels, describeBoardFilters, formatBoardD
 import type {BoardJob, BoardPreferences} from './job-board.tsx';
 import {messageSenders} from './message-receipt.tsx';
 import {formatRelativeStatusDate} from './status.ts';
+import {sourceLabels} from './sites.ts';
 
 function indentMultiline(value: string) {
   return value.trim().replace(/\r?\n/g, '\n  ');
@@ -82,6 +83,7 @@ export function formatBoardMarkdown({jobs, totalCount, preferences, now, account
     group.jobs.forEach((job, index) => {
       const titleSuffix = preferences.groupBy === 'company' ? '' : '｜' + job.company;
       lines.push('', '### ' + (index + 1) + '. ' + job.title + titleSuffix);
+      if (job.source) lines.push('- 来源：' + sourceLabels[job.source]);
       const tags = formatJobTags(job);
       if (tags.length) lines.push('- 标签：' + tags.join('、'));
       lines.push('- 状态：' + formatStatusLine(job, now));
@@ -90,6 +92,7 @@ export function formatBoardMarkdown({jobs, totalCount, preferences, now, account
       if (latestMessage) lines.push('- 最后对话：' + latestMessage);
       if (job.note.trim()) lines.push(formatNoteLine('JD 备注', job.note));
       if (job.companyNote.trim()) lines.push(formatNoteLine('公司备注', job.companyNote));
+      for (const note of job.companyNoteConflicts || []) lines.push(formatNoteLine('合并前的公司备注', note));
       if (job.url) lines.push('- 链接：' + job.url);
     });
   }

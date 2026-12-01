@@ -29,6 +29,59 @@ async function harness({db=new IDBFactory(),onSend}={}) {
 const row=(id,jobId,extra={})=>({id,jobId,name:'模拟联系人',companyName:'模拟公司',jobTitle:`职位 ${jobId}`,...extra});
 const snapshot=(account,rows)=>({type:'SNAPSHOT',account,rows});
 
+test('智联消息和搜索页归入已有 BOSS 工作台，公司归并并保留各自 JD 和公司备注', async()=>{
+  const h=await harness();
+  const chat={url:'https://i.zhaopin.com/im',tab:{id:2}};
+  const jobs={url:'https://www.zhaopin.com/jobs/?pageMode=search',tab:{id:3}};
+  const companyName='星河科技';
+  const companyId=A+':company:'+companyName;
+  assert.equal((await h.ingest(snapshot(A,[row('contact','CCL150020J01',{companyName,jobTitle:'前端工程师'})]))).ok,true);
+  assert.equal((await h.send({type:'SAVE_COMPANY_NOTE',account:A,companyId,note:'两边共享的备注'})).ok,true);
+  const chatRow=row('zhaopin:contact','zhaopin:CCL150020J01',{companyName:'星河',zhaopinCompanyId:'15002',jobTitle:'前端工程师'});
+  const initial=await h.ingest(snapshot(B,[chatRow]),chat);
+  assert.equal(initial.account,A);
+  assert.equal((await h.get(A)).companies.length,2);
+  const context={type:'PAGE_CONTEXT',account:B,jobId:chatRow.jobId,title:chatRow.jobTitle,companyName,zhaopinCompanyId:'15002',zhaopinFullName:true,favorite:true};
+  assert.equal((await h.ingest(context,jobs)).account,A);
+  assert.equal((await h.ingest(snapshot(B,[chatRow]),chat)).account,A);
+  assert.equal((await h.ingest(snapshot(A,[row('updated','second',{companyName:'星河'})]))).ok,true);
+  const db=await h.get(A);
+  assert.deepEqual(db.accounts,[A]);
+  assert.deepEqual(db.sources,['boss','zhaopin']);
+  assert.deepEqual(db.companies.map(company=>[company.id,company.note]),[[companyId,'两边共享的备注']]);
+  assert.deepEqual(db.jobs.map(job=>[job.id,job.source,job.companyId]),[[A+':job:CCL150020J01','boss',companyId],[A+':job:second','boss',companyId],[A+':job:zhaopin:CCL150020J01','zhaopin',companyId]]);
+  assert.equal(db.jobs[2].url,'https://www.zhaopin.com/jobdetail/CCL150020J01.htm');
+  const widget=await h.send({type:'WIDGET_GET',account:A,jobId:context.jobId,companyName,title:context.title,preview:true},jobs);
+  assert.equal(widget.data.companyNote,'两边共享的备注');
+  assert.equal(widget.data.jobs.length,3);
+
+  h.tabs.push({id:1,url:'https://www.zhipin.com/web/geek/chat',active:true},{id:2,url:chat.url});
+  const run=await h.send({type:'SYNC',account:A,source:'zhaopin'});
+  assert.equal(run.ok,true,run.error);
+  assert.equal(h.sent.at(-1).id,2);
+  assert.equal((await h.ingest({type:'CONVERSATION',account:B,row:chatRow,messages:[{id:'first',text:'您好',direction:'out',time:Date.now()}],requestId:'request',runId:run.runId,history:{runId:run.runId,pages:1,continuousFromStart:true,serverReportsEnd:true}},chat)).ok,true);
+
+  const backup=(await h.send({type:'EXPORT',account:A})).data;
+  assert.deepEqual(backup.platformAccounts,{boss:A,zhaopin:B});
+  const restored=await harness();
+  assert.equal((await restored.send({type:'IMPORT',json:JSON.stringify(backup)})).ok,true);
+  assert.equal((await restored.ingest(context,jobs)).account,A);
+  assert.equal((await restored.get(A)).jobs.length,3);
+});
+
+test('先识别智联时仍自动归入同一个工作台，模拟账号及另一个同平台账号独立', async()=>{
+  const h=await harness();
+  const chat={url:'https://i.zhaopin.com/im',tab:{id:2}};
+  const other='c'.repeat(24), mock='d'.repeat(24);
+  assert.equal((await h.ingest(snapshot(B,[]),chat)).account,B);
+  assert.equal((await h.ingest(snapshot(A,[]))).account,B);
+  assert.equal((await h.ingest(snapshot(other,[]))).account,other);
+  assert.equal((await h.ingest(snapshot(mock,[]),{url:'http://localhost:4173/zhaopin/im',tab:{id:3}})).account,mock);
+  assert.deepEqual((await h.get(B)).sources,['zhaopin','boss']);
+  assert.deepEqual((await h.get(other)).sources,['boss']);
+  assert.deepEqual((await h.get(mock)).sources,['zhaopin']);
+});
+
 test('升级已有 v2 数据库后，两种历史职位关联都能接收会话时间，并按账号隔离',async()=>{
   const factory=new IDBFactory();
   await new Promise((resolve,reject)=>{

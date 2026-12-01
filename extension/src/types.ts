@@ -1,3 +1,5 @@
+import type {JobSource} from './sites.ts';
+
 export type ExternalRecord = Record<string, any>;
 
 export interface Contribution {
@@ -33,6 +35,7 @@ export interface ConversationRecord {
 }
 
 export interface JobRecord extends ExternalRecord {
+  source?: JobSource;
   jobClosed?: boolean;
   jobClosedObservedAt?: number;
   autoContributions?: Record<string, Contributions>;
@@ -86,6 +89,7 @@ export interface WidgetData {
   companyId?: string;
   companyName?: string;
   companyNote?: string;
+  companyNoteConflicts?: {text: string}[];
   companyPersisted?: boolean;
   companyFavorite?: boolean;
   companyDeleted?: boolean;
@@ -113,12 +117,15 @@ export interface DatabaseSnapshot {
   companies: ExternalRecord[];
   sync: SyncState;
   syncIntervalSeconds: number;
+  sources?: JobSource[];
 }
 
 declare global {
   interface Window {
     __bossLocalHelper?: boolean;
     _PAGE?: {uid: string | number; name?: string};
+    $session?: ExternalRecord;
+    __INITIAL_STATE__?: ExternalRecord;
   }
   interface Element {
     __vue__?: ExternalRecord;

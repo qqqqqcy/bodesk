@@ -444,9 +444,9 @@ h1, h2, dl, dd, p { margin: 0; }
   font-weight: 400;
 }
 
-.board-col-title { width: 18%; }
+.board-col-title { width: 20%; }
 .board-col-company { width: 12%; }
-.board-col-latestMessage { width: 29%; }
+.board-col-latestMessage { width: 27%; }
 .board-col-status { width: 13%; }
 .board-col-detail { width: 16%; }
 .board-col-conditions { width: 12%; }
@@ -502,6 +502,11 @@ h1, h2, dl, dd, p { margin: 0; }
 }
 
 .board-job-title { font-weight: 500; }
+.board-source-icon {
+  flex: none;
+  margin-block-start: 2px;
+  object-fit: contain;
+}
 .board-job-name { display: grid; gap: 4px; }
 .board-job-closed { color: var(--muted); font-weight: 400; }
 .board-controls {
@@ -830,8 +835,8 @@ a.board-job-title:hover, a.board-job-title:focus-visible { text-decoration: unde
   .board-empty-wrap { padding: 28px 16px; }
   .page-actions { flex-wrap: wrap; }
   .sync-actions { justify-content: start; }
-  .board-col-title { width: 17%; }
-  .board-col-latestMessage { width: 30%; }
+  .board-col-title { width: 19%; }
+  .board-col-latestMessage { width: 28%; }
   .board-table-wrap { scroll-padding-inline-start: 140px; }
 }
 

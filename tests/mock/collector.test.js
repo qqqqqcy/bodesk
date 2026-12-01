@@ -9,7 +9,7 @@ import {inferStatus} from '../../extension/dist/core.js';
 async function collect(context, {scenario = 'normal', stopAfterPage = false, switchAfterPage = false, allRows = false, activityWindow} = {}) {
   const client = await clientFor(context);
   const source = (await readFile(new URL('../../extension/dist/main.js', import.meta.url), 'utf8'))
-    .replace(/const MOCK_ORIGIN\s*=\s*["']http:\/\/127\.0\.0\.1:4173["'];/, 'const MOCK_ORIGIN=' + JSON.stringify(client.origin) + ';');
+    .replace('http://127.0.0.1:4173', client.origin);
   await client.json('/__mock/state', {scenario});
   const config = await client.json('/__mock/state');
   const listing = await client.json('/__mock/list');
@@ -67,6 +67,42 @@ async function collect(context, {scenario = 'normal', stopAfterPage = false, swi
   const final = await run('start', 'test-run');
   return {output, client, final, delays, account, retry: () => run('retry', 'test-retry')};
 }
+
+test('智联模拟消息通过只读接口分两页采集并保留来源与简历状态', async context => {
+  const client=await clientFor(context);
+  const fixture=await client.json('/__mock/zhaopin');
+  const source=(await readFile(new URL('../../extension/dist/main.js',import.meta.url),'utf8')).replace('http://127.0.0.1:4173',client.origin);
+  const output=[],requests=[];
+  let listener;
+  const window={
+    $session:{hasLoginToken:true,userId:fixture.userId},
+    addEventListener(_name,handler){listener=handler;},
+    postMessage({data}){
+      output.push(data);
+      if(data.requestId)queueMicrotask(()=>deliver({...data,type:'INGEST_ACK',ok:true}));
+    },
+  };
+  const store={state:{im:{sessions:fixture.sessions,activeTab:'all',hasMoreSession:false}},
+    dispatch(action,{session,endTime}){
+      assert.equal(action,'im/fetchServiceTimeline');
+      requests.push(session.sessionId);
+      return client.json('/__mock/zhaopin/history?'+new URLSearchParams({sessionId:session.sessionId,endTime:String(endTime)}));
+    },
+  };
+  const document={addEventListener(){},querySelector(selector){return selector==='.zp-im-root'?{__vue__:{$store:store}}:null;}};
+  function deliver(data){return listener({source:window,origin:client.origin,data:{channel:'boss-local-helper-v1',direction:'to-page',data}});}
+  vm.runInNewContext(source,{window,document,location:{origin:client.origin,pathname:'/zhaopin/im'},crypto:webcrypto,TextEncoder,AbortController,AbortSignal,performance,setTimeout,setInterval(){}});
+  const account=createHash('sha256').update('zhaopin:mock:'+fixture.userId).digest('hex').slice(0,24);
+  await deliver({type:'SYNC',commandId:'start',runId:'zhaopin-run',account});
+  const deadline=Date.now()+2500;
+  while(!output.some(event=>event.type==='SYNC_PROGRESS'&&!event.sync.running)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(output.findLast(event=>event.type==='SYNC_PROGRESS')?.sync.complete,true);
+  assert.deepEqual(requests,['mock-zl-session-1','mock-zl-session-1','mock-zl-session-2']);
+  const pages=output.filter(event=>event.type==='CONVERSATION'&&event.row.jobId==='zhaopin:CCL150020J01');
+  assert.deepEqual(pages.map(page=>[page.history.pages,page.history.serverReportsEnd]),[[1,false],[2,true]]);
+  assert.equal(inferStatus({},pages.flatMap(page=>page.messages)).label,'您的附件简历已发送给对方');
+  assert.equal((await client.request('/zhaopin/jobdetail/CCL150020J01.htm')).status,200);
+});
 
 test('原插件 MAIN 脚本通过真实 HTTP 采集三页并保留账号与字段约定', async context => {
   const result = await collect(context, {scenario: 'multipage'});

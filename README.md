@@ -1,9 +1,9 @@
 <div align="center">
   <img src="extension/assets/icon-128.png" alt="BoDesk 图标" width="84" />
   <h1>BoDesk</h1>
-  <p><strong>BOSS直聘个人本地求职工作台</strong> · 沟通页轻量悬浮记录，独立看板统筹全流程进度与历史消息</p>
+  <p><strong>BOSS直聘与智联招聘的本地求职工作台</strong> · 沟通页轻量悬浮记录，独立看板统筹全流程进度与历史消息</p>
   <p>
-    <img src="https://img.shields.io/badge/version-0.14.1-365d80?style=flat-square" alt="Version 0.14.1" />
+    <img src="https://img.shields.io/badge/version-0.16.1-365d80?style=flat-square" alt="Version 0.16.1" />
     <img src="https://img.shields.io/badge/Manifest-V3-181818?style=flat-square" alt="Manifest V3" />
     <img src="https://img.shields.io/badge/storage-Local%20IndexedDB-2c6e49?style=flat-square" alt="Local-First IndexedDB" />
     <img src="https://img.shields.io/badge/browser-Chrome%20%2F%20Edge-4a5568?style=flat-square" alt="Chrome and Edge" />
@@ -119,8 +119,12 @@ npm run build:extension
 
 ### 3. 开始追踪
 
-1. 登录 BOSS直聘并打开任意「沟通」或「职位详情」页面，右下角即可看到 **BoDesk** 浮窗。
+1. 登录 BOSS直聘或智联招聘，打开「沟通 / 消息」或职位详情页，右下角即可看到 **BoDesk** 浮窗。智联职位搜索页也支持浮窗。
 2. 正常浏览会话即可自动积累状态记录；点击浮窗底部的 **BoDesk** 按钮（或工具栏 BoDesk 图标），可展开活动时间滑块、组合筛选与全量同步设置。
+
+3. 同一浏览器中只有一个可匹配的工作台时，首次识别另一平台的账号会自动关联。同名公司共用一份公司记录与备注，各 JD 标题前的图标显示发布平台。采集历史时选择「采集来源」，并打开对应平台的消息页。
+
+4. 在看板的筛选条件中选择「来源」，可查看指定平台的 JD。
 
 ---
 
@@ -128,7 +132,7 @@ npm run build:extension
 
 BoDesk 在设计上遵循最小权限与本地优先原则，具体数据与网络边界如下（详版说明见 [extension/README.md](extension/README.md)）：
 
-- **零外部传输**：除连接你正在访问的 BOSS直聘页面或本地 mock 服务外，扩展不向任何第三方服务器发送请求。
+- **本地存储**：扩展通过当前页面读取对应平台的求职信息。扩展保存的记录与备注留在浏览器本地。
 - **只读不写站点状态**：仅被动观察当前页面的聊天数据与只读历史接口（`getBossData`、`historyMsg`），**绝不**调用发送消息、发送简历或标记已读接口。
 - **入库字段白名单过滤**：写入本地数据库前主动剔除 `securityId`、Cookie、鉴权 Token 与头像等无关或敏感字段。
 - **真实站点限速与异常保护**：在真实 BOSS 页面主动补全历史时，默认每次请求至少间隔 `3` 秒（可在 `1–15` 秒调整），每 `20` 次请求强制休息 `20` 秒；遇到 `429`、`401`、`403` 或返回结构异常时立即中止任务并进入冷却保护，已保存记录不会丢失。

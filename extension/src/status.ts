@@ -36,10 +36,4 @@ export function formatRelativeStatusDate(value?: number, now = Date.now()): stri
   return '3 个月前';
 }
 
-export function jobURL(value?: string) {
-  try {
-    const url = new URL(value || '');
-    const allowed = ['https://www.zhipin.com', 'http://127.0.0.1:4173', 'http://localhost:4173'].includes(url.origin);
-    return allowed && /^\/job_detail\/[a-zA-Z0-9_-]+\.html$/.test(url.pathname) ? url.origin + url.pathname : '';
-  } catch { return ''; }
-}
+export {jobURL} from './sites.ts';

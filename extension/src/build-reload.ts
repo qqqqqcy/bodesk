@@ -1,8 +1,12 @@
+import {bossOrigin, mockOrigins, zhaopinAccountOrigin, zhaopinOrigin} from './sites.ts';
+
 const alarmName = 'boss-helper-build';
 const revisionKey = 'bossHelper.buildRevision';
 const pagePatterns = ['/web/*', '/job_detail/*', '/gongsi/job/*.html*'];
-const mockPages = ['http://127.0.0.1:4173', 'http://localhost:4173'].flatMap(origin => pagePatterns.map(path => origin + path));
-const sitePages = [...mockPages, ...pagePatterns.map(path => 'https://www.zhipin.com' + path)];
+const mockPages = mockOrigins.flatMap(origin => [...pagePatterns, '/zhaopin/*'].map(path => origin + path));
+const sitePages = [...mockPages, ...pagePatterns.map(path => bossOrigin + path),
+  ...['/jobs*', '/recommend*', '/jobdetail/*', '/companydetail/*'].map(path => zhaopinOrigin + path),
+  ...['/im', '/im?*', '/im/', '/ResumeCenter/MyCollect/Index*'].map(path => zhaopinAccountOrigin + path)];
 
 export function registerBuildReload(whenIdle: (reload: () => Promise<void>) => Promise<void>) {
   let checking = false;

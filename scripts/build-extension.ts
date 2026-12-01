@@ -16,6 +16,8 @@ export const extensionStaticFiles = [
   'assets/icon-32.png',
   'assets/icon-48.png',
   'assets/icon-128.png',
+  'assets/boss-favicon.ico',
+  'assets/zhaopin-favicon.ico',
 ];
 
 export async function buildExtension() {

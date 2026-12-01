@@ -11,7 +11,7 @@ const server = process.env.MOCK_ORIGIN ? null : createMockServer();
 if (server) await new Promise((resolve, reject) => {server.once('error', reject); server.listen(0, '127.0.0.1', resolve);});
 const origin = process.env.MOCK_ORIGIN ?? 'http://127.0.0.1:' + server.address().port;
 const main = (await readFile(new URL('../extension/dist/main.js', import.meta.url), 'utf8'))
-  .replace(/const MOCK_ORIGIN\s*=\s*["']http:\/\/127\.0\.0\.1:4173["'];/, 'const MOCK_ORIGIN=' + JSON.stringify(origin) + ';');
+  .replace('http://127.0.0.1:4173', origin);
 const settings = {
   origin, main, content: await readFile(new URL('../extension/dist/content.js', import.meta.url), 'utf8'), spaceName: 'Mock BOSS 覆盖验证 ' + Date.now(),
   core: (await readFile(new URL('../extension/dist/core.js', import.meta.url), 'utf8')).replace(/^export\s*\{[^}]+\};?$/gm, '') + '\nwindow.__smokeInferStatus = inferStatus; window.__smokeMergeJob = mergeJob;',

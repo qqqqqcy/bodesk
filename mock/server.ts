@@ -6,12 +6,14 @@ import {fileURLToPath} from 'node:url';
 import {ACCOUNTS, SCENARIOS, createWorld, listRows, jobPageFixtures, historyPage, appendMessage, switchJob} from './fixtures.ts';
 import type {Connect} from 'vite';
 import {isCompanyJobsPath} from '../extension/src/company-jobs.ts';
+import {zhaopinPage} from '../extension/src/sites.ts';
+import {zhaopinFixture} from './zhaopin.ts';
 
 const PUBLIC = resolve(fileURLToPath(new URL('./dist/', import.meta.url)));
 const MIME: Record<string, string> = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json'};
 const sessionWorld=(options?: Parameters<typeof createWorld>[0])=>{
   const world=createWorld(options);
-  return {...world,favoriteCompanies:world.scenario==='empty'?[]:['星河科技','仅收藏的示例公司'],deletionProbe:randomUUID().replaceAll('-','').slice(0,12)};
+  return {...world,favoriteCompanies:world.scenario==='empty'?[]:['星河科技','仅收藏的示例公司'],deletionProbe:randomUUID().replaceAll('-','').slice(0,12),zhaopin:zhaopinFixture(world.account,Date.now()),zhaopinFavorites:[] as string[]};
 };
 
 function json(response: ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}) {
@@ -52,6 +54,24 @@ export function createMockServer({webMiddleware}: {webMiddleware?: Connect.NextH
       }
       if (url.pathname === '/__mock/state' && request.method === 'GET') return ok({scenario: world.scenario, account: world.account, user: world.user, scenarios: SCENARIOS, accounts: ACCOUNTS, count: world.conversations.length});
       if (url.pathname === '/__mock/requests' && request.method === 'GET') return ok(world.requests);
+      if (url.pathname === '/__mock/zhaopin' && request.method === 'GET') {
+        const {userId,positions,sessions}=world.zhaopin;
+        return ok({userId,positions,sessions,favorites:world.zhaopinFavorites});
+      }
+      if (url.pathname === '/__mock/zhaopin/history' && request.method === 'GET') {
+        const messages=world.zhaopin.messages[url.searchParams.get('sessionId') || ''];
+        const endTime=Number(url.searchParams.get('endTime'));
+        if(!messages||!Number.isSafeInteger(endTime)||endTime<=0)throw new Error('无效智联历史参数');
+        const eligible=messages.filter(message=>message.time<=endTime);
+        return ok({list:eligible.slice(-2),isEndPage:eligible.length<=2});
+      }
+      if (url.pathname === '/__mock/zhaopin/favorite' && request.method === 'POST') {
+        const {number,favorite}=await bodyOf(request);
+        if (!world.zhaopin.positions.some(job=>job.number===number)||typeof favorite!=='boolean')throw new Error('无效智联收藏操作');
+        world.zhaopinFavorites=world.zhaopinFavorites.filter(id=>id!==number);
+        if(favorite)world.zhaopinFavorites.push(number);
+        return ok({favorites:world.zhaopinFavorites});
+      }
       if (url.pathname === '/__mock/jobs' && request.method === 'GET') return ok(jobPageFixtures(world));
       if (url.pathname === '/__mock/favorites' && request.method === 'GET') return ok({rows:jobPageFixtures(world).rows.filter(row=>world.favoriteJobIds.includes(row.encryptJobId))});
       if (url.pathname === '/__mock/company-favorites' && request.method === 'GET') return ok({names:world.favoriteCompanies});
@@ -118,8 +138,12 @@ export function createMockServer({webMiddleware}: {webMiddleware?: Connect.NextH
         return ok({code: 0, zpData: conversation.detail});
       }
       if (request.method !== 'GET' && request.method !== 'HEAD') return json(response, 405, {error: '不支持此方法'});
-      if (webMiddleware) return webMiddleware(request, response, () => json(response, 404, {error: '页面不存在'}));
-      const page = ['/', '/web/geek/chat', '/web/geek/jobs', '/web/geek/recommend'].includes(url.pathname) || /^\/job_detail\/[a-z0-9_-]+\.html$/.test(url.pathname) || isCompanyJobsPath(url.pathname);
+      const zhaopinMockPage = zhaopinPage('http://127.0.0.1:4173',url.pathname);
+      if (webMiddleware) {
+        if(zhaopinMockPage)request.url='/index.html';
+        return webMiddleware(request, response, () => json(response, 404, {error: '页面不存在'}));
+      }
+      const page = ['/', '/web/geek/chat', '/web/geek/jobs', '/web/geek/recommend'].includes(url.pathname) || /^\/job_detail\/[a-z0-9_-]+\.html$/.test(url.pathname) || isCompanyJobsPath(url.pathname) || zhaopinMockPage;
       if (!page && !url.pathname.startsWith('/assets/')) return json(response, 404, {error: '页面不存在'});
       const file = page ? resolve(PUBLIC, 'index.html') : resolve(PUBLIC, '.' + decodeURIComponent(url.pathname));
       if (!file.startsWith(PUBLIC + sep)) return json(response, 404, {error: '页面不存在'});

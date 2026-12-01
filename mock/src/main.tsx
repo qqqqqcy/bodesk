@@ -3,6 +3,7 @@ import {createRoot} from 'react-dom/client';
 import {api, errorText} from './api.ts';
 import {Chat} from './Chat.tsx';
 import {Jobs} from './Jobs.tsx';
+import {Zhaopin} from './Zhaopin.tsx';
 import type {MockConfig, RequestEntry} from './types.ts';
 import type {ExternalRecord} from '../../extension/src/types.ts';
 import './styles.css';
@@ -52,8 +53,9 @@ function App() {
     try {await api('/__mock/state', {scenario: nextScenario, account: nextAccount}); location.assign(location.pathname === '/web/geek/jobs' ? '/web/geek/jobs' : '/web/geek/chat');}
     catch (error) {setNotice(errorText(error));}
   }
+  if(location.pathname.startsWith('/zhaopin/'))return config?<Zhaopin config={config} />:<p role="status">{notice || '正在载入智联模拟数据…'}</p>;
   return <>
-    <header className="topbar"><a className="brand" href="/web/geek/chat">BOSS<span>MOCK / 沟通实验室</span></a><a href="/web/geek/jobs">职位列表</a><a href="/web/geek/recommend?tab=4&sub=1&tag=4">收藏职位</a><span className="local-badge">● 本地模拟环境</span></header>
+    <header className="topbar"><a className="brand" href="/web/geek/chat">BOSS<span>MOCK / 沟通实验室</span></a><a href="/web/geek/jobs">职位列表</a><a href="/web/geek/recommend?tab=4&sub=1&tag=4">收藏职位</a><a href="/zhaopin/jobs">智联模拟</a><span className="local-badge">● 本地模拟环境</span></header>
     <section className="lab" aria-label="开发场景控制"><label>测试场景<select id="scenario" data-testid="scenario" aria-label="测试场景" value={scenario} onChange={event => {setScenario(event.target.value); void reset(event.target.value, account);}}>{Object.entries(config?.scenarios || {}).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label>模拟账号<select id="account" data-testid="account" aria-label="模拟账号" value={account} onChange={event => {setAccount(event.target.value); void reset(scenario, event.target.value);}}>{Object.entries(config?.accounts || {}).map(([value, user]) => <option key={value} value={value}>{user.label}</option>)}</select></label><button id="reset" type="button" disabled={!config} onClick={() => void reset()}>重置当前场景</button><details className="help"><summary>如何联调</summary><p>运行 npm run dev，在扩展管理页加载项目根目录下的 extension，然后刷新页面。右下角浮窗提供职位状态、备注和删除；JD 看板提供采集、筛选与备份导出。</p><p>切换场景会重置网页数据并刷新页面；不同场景使用独立的会话与 JD ID，插件会新增一套记录，旧场景记录继续保留。全部姓名、公司与消息均为虚构。</p></details></section>
     <p id="notice" className="notice" role="status" hidden={!notice}>{notice}</p>
     {config && (location.pathname === '/web/geek/chat' || location.pathname === '/' ? <Chat config={config} notice={setNotice} /> : <Jobs notice={setNotice} />)}

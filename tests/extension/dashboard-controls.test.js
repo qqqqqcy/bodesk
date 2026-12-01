@@ -106,7 +106,7 @@ test('JD 看板支持独立折叠，组内按状态时间排序', async () => {
       latestMessage: {text: '下周有空沟通吗？', direction: 'in', time: Date.UTC(2026, 10, 26, 10)},
     },
     {id: 'legacy', title: '旧面试记录', status: 'interview_2'},
-    {id: 'other', title: '较早查看', status: 'resume_viewed', updatedAt: Date.UTC(2026, 10, 26), url: 'javascript:alert(1)'},
+    {id: 'other', title: '较早查看', source: 'zhaopin', status: 'resume_viewed', updatedAt: Date.UTC(2026, 10, 26), url: 'javascript:alert(1)'},
     {id: 'unknown', title: '未知职位', status: 'future_status'},
   ];
   const harness = browserHarness(source, async message => ({ok: true, data: {
@@ -124,7 +124,8 @@ test('JD 看板支持独立折叠，组内按状态时间排序', async () => {
   const viewed = document.querySelector('[aria-labelledby="board-status-resume_viewed"]');
   const rows = viewed.querySelectorAll('.board-job-row');
   assert.equal(rows.length, 2);
-  assert.deepEqual(Array.from(rows[0].cells, cell => cell.textContent).slice(0, 2), ['自动识别已查看', '模拟公司']);
+  assert.equal(rows[0].querySelector('.board-job-title').textContent, '自动识别已查看');
+  assert.equal(rows[0].cells[1].textContent, '模拟公司');
   assert.equal(rows[0].querySelector('.board-message-text').textContent, '下周有空沟通吗？');
   const incoming = rows[0].querySelector('.board-message-sender[data-direction="in"]');
   assert.equal(incoming.textContent, '对方');
@@ -138,7 +139,10 @@ test('JD 看板支持独立折叠，组内按状态时间排序', async () => {
   assert.equal(rows[0].querySelector('.board-col-latestMessage time').dateTime, '2026-11-26T10:00:00.000Z');
   assert.equal(rows[0].querySelector('.board-col-latestMessage time').textContent, formatRelativeStatusDate(Date.UTC(2026, 10, 26, 10)));
   assert.match(rows[0].querySelector('.board-col-latestMessage time').title, /^对话消息时间：\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/);
-  assert.equal(rows[0].cells[5].textContent, '25–40K · 上海 · 3–5年 · 本科');
+  const icons = Array.from(rows, row => row.querySelector('img.board-source-icon'));
+  assert.deepEqual(icons.map(icon => icon.alt), ['BOSS直聘', '智联招聘']);
+  assert.deepEqual(icons.map(icon => icon.getAttribute('src')), ['../assets/boss-favicon.ico', '../assets/zhaopin-favicon.ico']);
+  assert.equal(rows[0].querySelector('.board-col-conditions').textContent, '25–40K · 上海 · 3–5年 · 本科');
   assert.equal(rows[0].querySelector('details'), null);
   assert.equal(rows[0].querySelector('.board-note').textContent, '下周跟进\n准备面试');
   assert.equal(rows[0].querySelector('.board-note').title, '下周跟进\n准备面试');
@@ -217,6 +221,67 @@ test('仅支持状态、公司分组，筛选始终显示且保留旧设置中�
   assert.equal(saved.groupBy,'company');assert.equal(saved.filters.length,2);
   await button('清空筛选').emit('click');
   assert.equal(document.querySelectorAll('.board-job-row').length,3);
+});
+
+test('来源筛选支持选择、排除和恢复平台条件', async () => {
+  const jobs = [
+    {id: 'old-boss', title: 'BOSS 职位', status: 'passed', statusAt: Date.now()},
+    {id: 'zhaopin', title: '智联职位', source: 'zhaopin', status: 'passed', statusAt: Date.now()},
+  ];
+  const send = async () => ({ok: true, data: {...snapshot(), jobs}});
+  const first = browserHarness(source, send, options);
+  const {document} = first;
+  await flush();
+  const control = label => document.querySelector('button[aria-label="第 1 条的' + label + '"]');
+  const titles = page => [...page.querySelectorAll('.board-job-title')].map(title => title.textContent);
+  await chooseDropdown(control('筛选列'), '来源');
+  assert.equal(titles(document).length, 2);
+  await chooseDropdown(control('值'), '智联招聘');
+  assert.deepEqual(titles(document), ['智联职位']);
+  await chooseDropdown(control('条件'), '不等于');
+  assert.deepEqual(titles(document), ['BOSS 职位']);
+  const key = 'boss-helper.jd-board.preferences';
+  const preferences = first.window.localStorage.getItem(key);
+  const restored = browserHarness(source, send, {...options, setup(window) {window.localStorage.setItem(key, preferences);}});
+  await flush();
+  assert.deepEqual(titles(restored.document), ['BOSS 职位']);
+});
+
+test('拖动采集范围时即时筛选，取消恢复，松手保存', async () => {
+  const jobs = [
+    {id: 'recent', title: '近期职位', status: 'passed', statusAt: Date.now()},
+    {id: 'older', title: '十天前的职位', status: 'passed', statusAt: Date.now() - 10 * 86400000},
+  ];
+  const {window, document} = browserHarness(source, async () => ({ok: true, data: {...snapshot(), jobs}}), options);
+  await flush();
+  const control = document.querySelector('.board-range-control');
+  control.setPointerCapture = () => {};
+  control.querySelector('.board-range-rail').getBoundingClientRect = () => ({left: 0, width: 190});
+  const pointer = (type, clientX) => {
+    const event = new window.MouseEvent(type, {bubbles: true, cancelable: true, clientX});
+    Object.defineProperties(event, {isPrimary: {value: true}, pointerId: {value: 1}});
+    control.dispatchEvent(event);
+  };
+  const titles = () => Array.from(document.querySelectorAll('.board-job-title'), title => title.textContent);
+  const stored = () => JSON.parse(window.localStorage.getItem('boss-helper.jd-board.preferences'));
+  assert.deepEqual(titles(), ['近期职位']);
+  pointer('pointerdown', 70);
+  pointer('pointermove', 120);
+  await new Promise(resolve => window.requestAnimationFrame(resolve));
+  await flush();
+  assert.deepEqual(titles(), ['近期职位', '十天前的职位']);
+  const start = document.getElementById('board-activity-start');
+  assert.equal(start.value, '12');
+  assert.ok(document.querySelector('.board-summary output').textContent.includes(start.getAttribute('aria-valuetext')));
+  assert.equal(stored(), null);
+  pointer('pointercancel', 120);
+  await flush();
+  assert.deepEqual(titles(), ['近期职位']);
+  pointer('pointerdown', 70);
+  pointer('pointerup', 120);
+  await flush();
+  assert.deepEqual(titles(), ['近期职位', '十天前的职位']);
+  assert.equal(stored().range, 12);
 });
 
 test('JD 看板按真实活动筛选，并保留范围和折叠', async () => {

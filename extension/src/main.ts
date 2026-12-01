@@ -2,14 +2,19 @@ import type {ExternalRecord} from './types.ts';
 import {syncIntervalSeconds} from './sync-interval.ts';
 import {validActivityWindow, withinActivityWindow} from './activity-window.ts';
 import {isCompanyJobsPath} from './company-jobs.ts';
+import {mockOrigins, zhaopinPage} from './sites.ts';
+import {observeZhaopin} from './zhaopin.ts';
 type Progress = (running: boolean, message: string) => Promise<void>;
 
 (() => {
   if (window.__bossLocalHelper) return;
   window.__bossLocalHelper = true;
+  if (zhaopinPage(location.origin,location.pathname)) {
+    observeZhaopin();
+    return;
+  }
   const CHANNEL='boss-local-helper-v1';
-  const MOCK_ORIGIN='http://127.0.0.1:4173';
-  const isMock=location.origin===MOCK_ORIGIN||location.origin===MOCK_ORIGIN.replace('//127.0.0.1:','//localhost:');
+  const isMock=mockOrigins.includes(location.origin);
   const nativeFetch=window.fetch.bind(window);
   let syncing=false, stopped=false, lastSnapshot='', observing=false, activeController: AbortController | null=null, activeRunId: string | null=null, runController: AbortController | null=null;
   let lastRequest: number | null=null, requestCount=0, cooldownUntil=0, blockedUntil=0;

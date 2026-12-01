@@ -315,13 +315,18 @@ test('静态页面、职位路径、错误输入及跨源写入', async context 
 test('单一扩展同时支持真实站点与本地 mock，mock 账号使用专用命名空间', async () => {
   const extension = new URL('../../extension/', import.meta.url);
   const manifest = JSON.parse(await readFile(new URL('manifest.json', extension), 'utf8'));
-  assert.deepEqual(manifest.host_permissions, ['https://www.zhipin.com/*', 'http://127.0.0.1:4173/*', 'http://localhost:4173/*']);
+  assert.deepEqual(manifest.host_permissions, ['https://www.zhipin.com/*', 'https://www.zhaopin.com/*', 'https://i.zhaopin.com/*', 'http://127.0.0.1:4173/*', 'http://localhost:4173/*']);
   assert.ok(manifest.content_scripts.every(script => ['https://www.zhipin.com/web/*', 'http://127.0.0.1:4173/web/*'].every(pattern => script.matches.includes(pattern))));
   assert.ok(manifest.content_scripts.every(script => ['https://www.zhipin.com', 'http://127.0.0.1:4173', 'http://localhost:4173'].every(origin => script.matches.includes(origin + '/gongsi/job/*.html*'))));
   const main = await readFile(new URL('src/main.ts', extension), 'utf8');
-  assert.match(main, /const MOCK_ORIGIN='http:\/\/127\.0\.0\.1:4173';/);
   assert.match(main, /isMock\?'boss:mock:':'boss:'/);
-  const background = await readFile(new URL('src/background.ts', extension), 'utf8');
-  assert.match(background, /SITE_ORIGINS=\['https:\/\/www\.zhipin\.com','http:\/\/127\.0\.0\.1:4173','http:\/\/localhost:4173'\]/);
-  assert.match(background, /SITE_ORIGINS\.map\(origin=>origin\+'\/web\/geek\/chat\*'\)/);
+  const zhaopin = await readFile(new URL('src/zhaopin.ts', extension), 'utf8');
+  assert.match(zhaopin, /'zhaopin:mock:' : 'zhaopin:'/);
+  const {mockOrigins, sourceGroup, zhaopinPage} = await import('../../extension/src/sites.ts');
+  assert.deepEqual(mockOrigins, ['http://127.0.0.1:4173','http://localhost:4173']);
+  assert.equal(sourceGroup('https://www.zhaopin.com/jobs'), 'real');
+  assert.equal(sourceGroup('https://i.zhaopin.com/im'), 'real');
+  assert.equal(sourceGroup(mockOrigins[0]+'/zhaopin/im'), 'mock');
+  assert.ok(zhaopinPage(mockOrigins[0],'/zhaopin/im'));
+  assert.equal(zhaopinPage('https://i.zhaopin.com','/im/greeting/setting'),false);
 });

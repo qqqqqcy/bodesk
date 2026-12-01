@@ -1,4 +1,5 @@
 import type {ExternalRecord} from './types.ts';
+import type {JobSource} from './sites.ts';
 
 const backupStores = ['companies', 'jobs', 'conversations', 'messages', 'events'] as const;
 type BackupStore = typeof backupStores[number];
@@ -28,7 +29,7 @@ function isBackupRecord(store: BackupStore, row: unknown, account: string): row 
   const ids = (value: unknown, prefix: string) => value == null || Array.isArray(value) && value.every(item => id(item, prefix));
   const ref = (value: unknown, prefix: string) => value == null || value === '' || id(value, prefix);
   if (!record(row) || row.account !== account || !id(row.id, prefixes[store])) return false;
-  if (store === 'companies') return typeof row.name === 'string' && optionalText(row.note);
+  if (store === 'companies') return typeof row.name === 'string' && optionalText(row.note) && ref(row.mergedInto, 'company:');
   if (store === 'conversations') return ref(row.companyId, 'company:') && ids(row.jobIds, 'job:') && optionalText(row.jobId) && optionalText(row.lastText);
   if (store === 'messages') return id(row.conversationId, 'conversation:') && optionalText(row.messageId) && optionalText(row.jobId) && optionalText(row.text);
   if (store === 'events') return ref(row.jobId, 'job:') && (ref(row.conversationId, 'conversation:') || row.source === 'sync_error' && optionalText(row.conversationId));
@@ -44,8 +45,9 @@ export function readBackup(json: unknown) {
   let data: unknown;
   try {data = JSON.parse(json);} catch {throw new Error('内容不是有效的 JSON');}
   if (!record(data) || typeof data.account !== 'string' || !/^[a-f0-9]{24}$/.test(data.account)) throw new Error('请提供 BoDesk 导出的账号备份');
-  const {account, sourceGroup} = data;
+  const {account, sourceGroup, platformAccounts} = data;
   if (sourceGroup !== undefined && sourceGroup !== 'real' && sourceGroup !== 'mock') throw new Error('备份的账号来源无效');
+  if (platformAccounts !== undefined && (!sourceGroup || !record(platformAccounts) || !Object.values(platformAccounts).includes(account) || Object.entries(platformAccounts).some(([source, id]) => !['boss','zhaopin'].includes(source) || typeof id !== 'string' || !/^[a-f0-9]{24}$/.test(id)))) throw new Error('备份的平台账号无效');
   const tables: [BackupStore, ExternalRecord[]][] = [];
   for (const store of backupStores) {
     const rows = data[store];
@@ -58,5 +60,5 @@ export function readBackup(json: unknown) {
     }
     tables.push([store, rows]);
   }
-  return {account, sourceGroup: sourceGroup as BackupGroup | undefined, tables};
+  return {account, sourceGroup: sourceGroup as BackupGroup | undefined, platformAccounts: platformAccounts as Partial<Record<JobSource,string>> | undefined, tables};
 }

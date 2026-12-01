@@ -8,11 +8,9 @@ import {syncInterval, syncIntervalSeconds, validSyncInterval} from './sync-inter
 import {validActivityWindow, withinActivityWindow} from './activity-window.ts';
 import {readBackup} from './backup.ts';
 import {isCompanyJobsPath} from './company-jobs.ts';
+import {bossOrigin, jobLink, jobSource, jobURL, mockOrigins, pageSource, siteOrigin, sourceGroup, zhaopinAccountOrigin, zhaopinChat, zhaopinPage} from './sites.ts';
+import type {JobSource} from './sites.ts';
 const DB_NAME='boss-local-helper', DB_VERSION=3, STATUS_SCHEMA=7;
-const SITE_ORIGINS=['https://www.zhipin.com','http://127.0.0.1:4173','http://localhost:4173'];
-const siteOrigin=(value?: string)=>{try{const url=new URL(value || '');return SITE_ORIGINS.includes(url.origin)?url.origin:null;}catch{return null;}};
-const sourceGroup=(value?: string)=>{const origin=siteOrigin(value);return !origin?null:origin===SITE_ORIGINS[0]?'real':'mock';};
-const jobOrigin=(value: string | undefined,fallback: string | null)=>{try{const url=new URL(value || '');return siteOrigin(value)&&url.pathname.startsWith('/job_detail/')?url.origin:fallback;}catch{return fallback;}};
 const stores=['companies','jobs','conversations','messages','events','meta'];
 const dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
   const request = indexedDB.open(DB_NAME, DB_VERSION);
@@ -61,14 +59,77 @@ const key=(a: string,id: string)=>`${a}:${id}`;
 const earliest=(...values: unknown[])=>values.reduce<number>((min,value)=>typeof value==='number'&&Number.isFinite(value)&&value>0&&(!min||value<min)?value:min,0);
 const companyKey=(account: string,name: string)=>key(account,'company:'+name.normalize('NFKC').trim().toLowerCase());
 const validJobId=(account: string,id: unknown)=>typeof id==='string'&&id.length<=200&&id.startsWith(key(account,'job:'))&&!!id.slice(key(account,'job:').length).trim();
-async function deleteJobs(account: string,jobs: ExternalRecord[],companyId?: string): Promise<Change[]> {
+async function getCompany(account: string,id: string,read=(companyId: string)=>op('companies','get',companyId)) {
+  const visited=new Set<string>();
+  while(typeof id==='string'&&id.startsWith(key(account,'company:'))&&!visited.has(id)){
+    visited.add(id);
+    const company=await read(id);
+    if(!company||company.account!==account)return undefined;
+    if(!company.mergedInto)return company;
+    id=company.mergedInto;
+  }
+}
+async function resolveZhaopinCompanies(account: string, rows: ExternalRecord[]) {
+  const candidates=rows.filter(row=>typeof row.companyName==='string'&&row.companyName.trim()&&row.companyName.length<=180&&/^\d{1,20}$/.test(row.zhaopinCompanyId||''));
+  if(!candidates.length)return;
+  const companies=await accountRows('companies',account);
+  const byId=new Map(companies.map(company=>[company.id,company]));
+  const bySiteId=new Map(companies.filter(company=>company.zhaopinCompanyId).map(company=>[company.zhaopinCompanyId,company]));
+  for(const row of candidates){
+    const siteId=row.zhaopinCompanyId;
+    const previous=bySiteId.get(siteId);
+    const suppliedName=row.companyName.trim();
+    const name=previous?.zhaopinFullName&&!row.zhaopinFullName?previous.name||suppliedName:suppliedName;
+    const id=previous&&!row.zhaopinFullName?previous.id:companyKey(account,name);
+    const current=byId.get(id);
+    const target=current?.mergedInto?undefined:current;
+    const alternate=byId.get(companyKey(account,suppliedName));
+    const alias=alternate&&alternate.id!==id&&!alternate.mergedInto&&(!alternate.zhaopinCompanyId||alternate.zhaopinCompanyId===siteId)?alternate:undefined;
+    const moved=previous&&previous.id!==id?previous:alias;
+    const fullName=row.zhaopinFullName===true||previous?.zhaopinFullName===true;
+    row.companyName=target?.name||name;
+    if(!moved&&target&&target.zhaopinCompanyId===siteId&&target.zhaopinFullName===fullName)continue;
+    const next: ExternalRecord={...moved,...target,id,account,name:row.companyName,zhaopinCompanyId:siteId,zhaopinFullName:fullName};
+    if(moved){
+      if(moved.deleted||target?.deleted)Object.assign(next,{deleted:true,deletedAt:Math.max(moved.deletedAt||0,target?.deletedAt||0)});
+      else{
+        const movedFavorites=companyFavorites(moved),targetFavorites=companyFavorites(target);
+        next.favoriteBySource={boss:!!(movedFavorites.boss||targetFavorites.boss),zhaopin:!!(movedFavorites.zhaopin||targetFavorites.zhaopin)};
+        next.favorite=Object.values(next.favoriteBySource).some(Boolean);
+        if(!target?.note&&moved.note)next.note=moved.note;
+        const conflicts=[...(target?.noteConflicts||[]),...(moved.noteConflicts||[]),...(moved.note?[{text:moved.note,sourceId:moved.id}]:[])];
+        next.noteConflicts=[...new Map(conflicts.filter(entry=>entry.text!==next.note).map(entry=>[entry.text,entry])).values()];
+      }
+    }
+    const changes: Change[]=[['companies','put',next]];
+    if(moved){
+      const [jobs,conversations]=await Promise.all([accountRows('jobs',account),accountRows('conversations',account)]);
+      const relatedJobs=jobs.filter(job=>job.companyId===moved.id||job.companyId===id);
+      if(next.deleted)changes.push(...await deleteJobs(account,relatedJobs.filter(job=>!job.deleted),id,moved.id));
+      for(const job of relatedJobs.filter(job=>job.companyId===moved.id&&(!next.deleted||job.deleted)))changes.push(['jobs','put',{...job,companyId:id}]);
+      if(!next.deleted)for(const conversation of conversations.filter(item=>item.companyId===moved.id))changes.push(['conversations','put',{...conversation,companyId:id}]);
+      const redirect={id:moved.id,account,name:moved.name,mergedInto:id};
+      for(const old of byId.values())if(old.mergedInto===moved.id){
+        const updated={...old,mergedInto:id};
+        changes.push(['companies','put',updated]);
+        byId.set(old.id,updated);
+      }
+      changes.push(['companies','put',redirect]);
+      byId.set(moved.id,redirect);
+    }
+    await commit(changes);
+    byId.set(id,next);
+    bySiteId.set(siteId,next);
+  }
+}
+async function deleteJobs(account: string,jobs: ExternalRecord[],companyId?: string,previousCompanyId?: string): Promise<Change[]> {
   const ids=new Set(jobs.map(job=>job.id));
   const tokens=new Set(jobs.map(job=>job.id.slice(key(account,'job:').length)));
   const [conversations,events]=await Promise.all([accountRows('conversations',account),accountRows('events',account)]);
   const changes: Change[]=jobs.map(job=>['jobs','put',{id:job.id,account,deleted:true,autoSchemaVersion:STATUS_SCHEMA,deletedAt:Date.now(),...(companyId?{companyId}:{})}]);
   for(const conversation of conversations){
     if(conversation.account!==account)continue;
-    const clearCompany=!!companyId&&conversation.companyId===companyId;
+    const clearCompany=!!companyId&&(conversation.companyId===companyId||!!previousCompanyId&&conversation.companyId===previousCompanyId);
     const clearJob=tokens.has(conversation.jobId);
     if(clearCompany||clearJob)changes.push(['conversations','put',{...conversation,...(clearCompany?{companyId:''}:{}),...(clearJob?{jobId:'',jobTitle:''}:{})}]);
   }
@@ -79,7 +140,7 @@ function validateNote(note: unknown){if(typeof note!=='string'||note.length>1000
 async function noteCompany(account: string,id: string,name?: string): Promise<ExternalRecord>{
   if(typeof id!=='string'||!id.startsWith(key(account,'company:')))throw new Error('无效公司 ID');
   if(name!==undefined&&(typeof name!=='string'||!name.normalize('NFKC').trim()||name.length>180))throw new Error('无效公司名称');
-  const existing=await op('companies','get',id);
+  const existing=await getCompany(account,id);
   if(existing){if(existing.account!==account||existing.deleted)throw new Error('找不到当前账号的公司');return existing;}
   if(name===undefined||id!==companyKey(account,name))throw new Error('公司 ID 与名称不匹配');
   return {id,account,name:name.trim()};
@@ -105,8 +166,9 @@ async function saveJob(message: ExternalRecord,origin?: string | null){
     const context=message.context;
     if(!context||typeof context!=='object'||Array.isArray(context)||typeof context.title!=='string'||!context.title.trim()||context.title.length>200)throw new Error('缺少有效的职位上下文');
     company=await noteCompany(account,context.companyId,context.companyName);
-    const jobSite=origin||(await accountSource(account)==='mock'?SITE_ORIGINS[1]:SITE_ORIGINS[0]);
-    job={id:message.jobId,account,companyId:company.id,title:context.title.trim(),url:jobSite+'/job_detail/'+encodeURIComponent(message.jobId.slice(key(account,'job:').length))+'.html',autoContributions:{},autoSchemaVersion:STATUS_SCHEMA,autoStatus:'unknown',autoLabel:'未知',status:'unknown',manual:false,manualStatus:null,conversationIds:[],firstConversationAt:0};
+    const jobSite=origin||(await accountSource(account)==='mock'?mockOrigins[0]:bossOrigin);
+    const token=message.jobId.slice(key(account,'job:').length);
+    job={id:message.jobId,account,companyId:company.id,title:context.title.trim(),url:jobLink(token,jobSite),source:jobSource(token),autoContributions:{},autoSchemaVersion:STATUS_SCHEMA,autoStatus:'unknown',autoLabel:'未知',status:'unknown',manual:false,manualStatus:null,conversationIds:[],firstConversationAt:0};
     if(origin)observeJobClosure(job,context.jobClosed);
   }
   const next: ExternalRecord={...job,updatedAt:Date.now()};
@@ -125,7 +187,7 @@ async function currentAccount(){return meta('activeAccount',null);}
 async function accountSource(account: string,expected?: string | null){
   let group=await meta(key(account,'sourceGroup'),null);
   if(!group){
-    const groups=new Set((await accountRows('jobs',account)).filter(j=>jobOrigin(j.url,null)).map(j=>sourceGroup(j.url)));
+    const groups=new Set((await accountRows('jobs',account)).filter(j=>jobURL(j.url)).map(j=>sourceGroup(j.url)));
     if(groups.size!==1)throw new Error('无法确定历史账号来源，请重新识别账号');
     group=[...groups][0];
     if(expected&&group!==expected)throw new Error('账号与页面来源不匹配');
@@ -134,7 +196,7 @@ async function accountSource(account: string,expected?: string | null){
   if(!['real','mock'].includes(group)||expected&&group!==expected)throw new Error('账号与页面来源不匹配');
   return group;
 }
-async function registerAccount(account: string,group: string,displayName?: unknown){
+async function registerAccount(account: string,group: string,displayName: unknown,changes: Change[]=[]){
   const accounts=await meta('accounts',[]),active=await currentAccount();
   let known=accounts.includes(account)||active===account;
   if(!known){
@@ -144,11 +206,40 @@ async function registerAccount(account: string,group: string,displayName?: unkno
     }
   }
   if(known)await accountSource(account,group);
-  else await setMeta(key(account,'sourceGroup'),group);
-  if(active&&!accounts.includes(active)||!accounts.includes(account))await setMeta('accounts',[...new Set([...accounts,...(active?[active]:[]),account])]);if(!active)await setMeta('activeAccount',account);
+  else changes.push(['meta','put',{id:key(account,'sourceGroup'),value:group}]);
+  if(active&&!accounts.includes(active)||!accounts.includes(account))changes.push(['meta','put',{id:'accounts',value:[...new Set([...accounts,...(active?[active]:[]),account])]}]);
+  if(!active)changes.push(['meta','put',{id:'activeAccount',value:account}]);
   const name=typeof displayName==='string'?displayName.trim().slice(0,120):'';
   const nameKey=key(account,'accountName');
-  if(name&&name!==await meta(nameKey,''))await setMeta(nameKey,name);
+  if(name&&name!==await meta(nameKey,''))changes.push(['meta','put',{id:nameKey,value:name}]);
+  await commit(changes);
+}
+
+const identityKey=(group: string, source: JobSource, id: string)=>'identity:'+group+':'+source+':'+id;
+async function platformAccounts(account: string): Promise<Partial<Record<JobSource,string>>> {
+  return meta(key(account,'platformAccounts'),{boss:account});
+}
+async function registerPlatformAccount(id: string, group: string, source: JobSource, name: unknown) {
+  const binding=identityKey(group,source,id);
+  let account: string | null=await meta(binding,null);
+  if(account){await registerAccount(account,group,source==='boss'||!(await platformAccounts(account)).boss?name:undefined);return account;}
+  const accounts: string[]=await meta('accounts',[]);
+  if(accounts.includes(id)){
+    const identities=await platformAccounts(id);
+    if(identities[source]&&identities[source]!==id)throw new Error('平台账号与现有工作台不匹配');
+    account=id;
+  }else{
+    const matching: string[]=[];
+    for(const candidate of accounts)if(await accountSource(candidate).catch(()=>null)===group)matching.push(candidate);
+    if(matching.length===1&&!(await platformAccounts(matching[0]))[source])account=matching[0];
+  }
+  const existing=account?await platformAccounts(account):{};
+  account??=id;
+  await registerAccount(account,group,source==='boss'||!existing.boss?name:undefined,[
+    ['meta','put',{id:key(account,'platformAccounts'),value:{...existing,[source]:id}}],
+    ['meta','put',{id:binding,value:account}],
+  ]);
+  return account;
 }
 async function requireSiteAccount(account: string,sender: chrome.runtime.MessageSender){
   if(typeof account!=='string'||!account)throw new Error('页面账号尚未识别，请稍后重试');
@@ -169,6 +260,19 @@ async function importBackup(json: unknown){
   const group=backup.sourceGroup??[...jobGroups][0]??knownGroup;
   if(knownGroup&&group!==knownGroup)throw new Error('备份与现有账号的来源不一致');
   const changes: Change[]=[];
+  if(backup.platformAccounts&&group){
+    const identities=knownGroup?await platformAccounts(account):{};
+    for(const source of ['boss','zhaopin'] as const){
+      const id=backup.platformAccounts[source];
+      if(!id)continue;
+      const binding=identityKey(group,source,id);
+      const owner=await meta(binding,null);
+      if(owner&&owner!==account||identities[source]&&identities[source]!==id)throw new Error('备份的平台账号已关联其他工作台');
+      identities[source]=id;
+      changes.push(['meta','put',{id:binding,value:account}]);
+    }
+    changes.push(['meta','put',{id:key(account,'platformAccounts'),value:identities}]);
+  }
   let added=0,skipped=0;
   for(const [store,rows] of backup.tables){
     if(!rows.length)continue;
@@ -210,7 +314,7 @@ function filterExportData(account: string, exported: ExternalRecord, jobIds: unk
   const referencedCompanies = new Set<string>(
     [...jobs, ...conversations].map((item: ExternalRecord) => item.companyId).filter((id): id is string => typeof id === 'string' && id.length > 0)
   );
-  const companies = exported.companies.filter((company: ExternalRecord) => referencedCompanies.has(company.id));
+  const companies = exported.companies.filter((company: ExternalRecord) => referencedCompanies.has(company.id)||referencedCompanies.has(company.mergedInto));
   const messages = exported.messages.filter((message: ExternalRecord) =>
     keptConversations.has(message.conversationId) && (!message.jobId || keptJobTokens.has(message.jobId))
   );
@@ -265,10 +369,11 @@ function observeJobClosure(job: ExternalRecord, closed: unknown) {
 function validateJobClosure(value: ExternalRecord){
   if(Object.hasOwn(value,'jobClosed')&&typeof value.jobClosed!=='boolean')throw new Error('无效职位关闭状态');
 }
-function validateFavorites(rows: ExternalRecord[]){
+const validJobToken=(token: unknown,source: JobSource)=>typeof token==='string'&&(source==='zhaopin'?/^zhaopin:[a-zA-Z0-9_-]{1,150}$/:/^[a-zA-Z0-9_-]{1,150}$/).test(token);
+function validateFavorites(rows: ExternalRecord[],source: JobSource){
   if(!Array.isArray(rows)||rows.length>10000)throw new Error('无效收藏列表');
   for(const row of rows){
-    if(!row||typeof row!=='object'||Array.isArray(row)||typeof row.jobId!=='string'||!/^[a-zA-Z0-9_-]{1,150}$/.test(row.jobId)||typeof row.favorite!=='boolean')throw new Error('无效收藏职位');
+    if(!row||typeof row!=='object'||Array.isArray(row)||!validJobToken(row.jobId,source)||typeof row.favorite!=='boolean')throw new Error('无效收藏职位');
     validateJobClosure(row);
     for(const [field,max] of [['companyName',180],['title',200],['salary',100],['location',100],['experience',100],['degree',100]] as const)if(row[field]!=null&&(typeof row[field]!=='string'||row[field].length>max))throw new Error('无效收藏字段');
     if(row.favorite&&(!row.companyName?.trim()||!row.title?.trim()))throw new Error('收藏职位缺少公司或标题');
@@ -280,14 +385,16 @@ async function ingestFavorites(account: string,rows: ExternalRecord[],origin: st
     const id=key(account,'job:'+row.jobId),previous=await op('jobs','get',id);
     if(previous?.deleted)continue;
     if(!row.favorite&&previous?.favorite!==true)continue;
-    const companyId=previous?.companyId||(row.favorite?companyKey(account,row.companyName):null);
-    const company=companyId?await op('companies','get',companyId):null;
+    const proposedCompany=previous?.companyId||(row.favorite?companyKey(account,row.companyName):null);
+    const company=proposedCompany?await getCompany(account,proposedCompany):null;
+    const companyId=company?.id||proposedCompany;
     if(company?.deleted)continue;
     if(row.favorite&&!company)changes.push(['companies','put',{id:companyId,account,name:row.companyName.trim(),updatedAt:Date.now()}]);
     const next: ExternalRecord=previous?{...previous}:{id,account,companyId,title:row.title.trim(),status:'unknown',autoStatus:'unknown',manual:false,manualStatus:null,autoContributions:{},autoSchemaVersion:STATUS_SCHEMA,conversationIds:[],firstConversationAt:0};
     next.favorite=row.favorite;
     if(row.favorite)observeJobClosure(next,row.jobClosed);
-    next.url=jobOrigin(previous?.url,origin)+'/job_detail/'+encodeURIComponent(row.jobId)+'.html';
+    next.url=jobLink(row.jobId,origin,previous?.url);
+    next.source=jobSource(row.jobId);
     for(const field of ['salary','location','experience','degree'])if(!next[field]&&row[field])next[field]=row[field];
     if(!previous||Object.entries(next).some(([field,value])=>!Object.is(previous[field],value)))changes.push(['jobs','put',{...next,updatedAt:Date.now()}]);
   }
@@ -296,19 +403,22 @@ async function ingestFavorites(account: string,rows: ExternalRecord[],origin: st
 function validateCompanyFavorites(rows: ExternalRecord[]){
   if(!Array.isArray(rows)||rows.length>10000||rows.some(row=>!row||typeof row.companyName!=='string'||!row.companyName.trim()||row.companyName.length>180||typeof row.favorite!=='boolean'))throw new Error('无效收藏公司');
 }
-async function ingestCompanyFavorites(account: string,rows: ExternalRecord[]){
+const companyFavorites=(company?: ExternalRecord): Partial<Record<JobSource,boolean>>=>company?.favoriteBySource||{boss:company?.favorite===true};
+async function ingestCompanyFavorites(account: string,rows: ExternalRecord[],source: JobSource){
   const changes: Change[]=[];
   for(const [id,row] of new Map(rows.map(row=>[companyKey(account,row.companyName),row]))){
-    const previous=await op('companies','get',id);
-    if(previous?.deleted||!!previous?.favorite===row.favorite)continue;
-    changes.push(['companies','put',{...previous,id,account,name:previous?.name||row.companyName.trim(),favorite:row.favorite,updatedAt:Date.now()}]);
+    const previous=await getCompany(account,id);
+    const bySource=companyFavorites(previous);
+    if(previous?.deleted||!!bySource[source]===row.favorite)continue;
+    const favoriteBySource={...bySource,[source]:row.favorite};
+    changes.push(['companies','put',{...previous,id:previous?.id||id,account,name:previous?.name||row.companyName.trim(),favorite:Object.values(favoriteBySource).some(Boolean),favoriteBySource,updatedAt:Date.now()}]);
   }
   if(changes.length){await commit(changes);chrome.runtime.sendMessage?.({type:'FAVORITES_CHANGED',account})?.catch(()=>{});}
 }
 function awaitingContact(job: ExternalRecord,withMessages: Set<string>){
   return !job.manual&&!job.manualStatus&&(!job.status||job.status==='unknown')&&!withMessages.has(job.id);
 }
-async function ingestBatch(account: string,items: ExternalRecord[],selectedId?: string,origin='https://www.zhipin.com'){
+async function ingestBatch(account: string,items: ExternalRecord[],selectedId?: string,origin=bossOrigin){
   const changes: Change[]=[], cache=new Map();let summary: ExternalRecord | null=null,legacyConversations: ExternalRecord[] | undefined;
   async function get(store: string,id: string): Promise<ExternalRecord | undefined>{const k=store+'\0'+id;if(!cache.has(k))cache.set(k,await op(store,'get',id));return cache.get(k);}
   function put(store: string,value: ExternalRecord){cache.set(store+'\0'+value.id,value);changes.push([store,'put',value]);}
@@ -343,9 +453,11 @@ async function ingestBatch(account: string,items: ExternalRecord[],selectedId?: 
     const storedPrevious=jid?await get('jobs',jid):null;
     const previous=storedPrevious?.deleted?null:await migrateContributions(storedPrevious);
     const companyName=String(detail.companyName||(!previous?.detailCompany&&row.companyName)||'公司待识别').slice(0,180);
-    const companyId=storedPrevious?.deleted&&storedPrevious.companyId?storedPrevious.companyId:detail.companyName||!previous?.companyId?companyKey(account,companyName):previous.companyId;
-    const company=await get('companies',companyId);
-    if(!company?.deleted&&(!previous?.companyId||detail.companyName||!previous?.detailCompany))put('companies',{...company,id:companyId,account,name:companyName,updatedAt:Date.now()});
+    const proposedCompany=storedPrevious?.deleted&&storedPrevious.companyId?storedPrevious.companyId:detail.companyName||!previous?.companyId?companyKey(account,companyName):previous.companyId;
+    const company=await getCompany(account,proposedCompany,id=>get('companies',id));
+    const companyId=company?.id||proposedCompany;
+    const name=company?.zhaopinFullName?company.name:companyName;
+    if(!company?.deleted&&(!previous?.companyId||detail.companyName||!previous?.detailCompany))put('companies',{...company,id:companyId,account,name,updatedAt:Date.now()});
     const saved=new Map((await conversationMessages(cid)).map(m=>[m.id,m]));
     for(const m of messages){if(!m.id)continue;const id=key(account,'message:'+row.id+':'+m.id),old=saved.get(id);const item={...old,...m,id,messageId:m.id,account,conversationId:cid};if(m.isSystem==null&&typeof old?.isSystem==='boolean')item.isSystem=old.isSystem;if((!m.text)&&old?.text)item.text=old.text;if(m.direction==='unknown'&&old?.direction){item.direction=old.direction;item.directionBasis=old.directionBasis||'legacy';}if(!m.time&&old?.time)item.time=old.time;if(m.templateId==null&&old?.templateId!=null)item.templateId=old.templateId;if(old?.status===2||old?.status===1&&m.status!==2)item.status=old.status;saved.set(item.id,item);put('messages',item);}
     const firstMessageAt=earliest(prev?.firstMessageAt,...[...saved.values()].map(m=>m.time));
@@ -365,7 +477,8 @@ async function ingestBatch(account: string,items: ExternalRecord[],selectedId?: 
         if(old.status!==updated.status)put('events',{id:key(account,crypto.randomUUID()),account,jobId:old.id,status:updated.status,source:'automatic',evidence:updated.evidence,time:Date.now()});
       }
       const value=mergeAutoContribution(previous?.autoContributions?.[cid],contribution(row,observations,jobToken,multiple),multiple);
-      next=mergeJob(previous,{id:jid,account,companyId,title:detail.title||(!previous?.detailTitle&&row.jobTitle)||previous?.title||'待识别 JD',detailTitle:!!detail.title||!!previous?.detailTitle,detailCompany:!!detail.companyName||!!previous?.detailCompany,url:jobOrigin(previous?.url,origin)+'/job_detail/'+encodeURIComponent(jobToken)+'.html',salary:detail.salary||previous?.salary||'',location:detail.location||previous?.location||'',experience:detail.experience||previous?.experience||'',degree:detail.degree||previous?.degree||'',autoContributions:{...previous?.autoContributions,[cid]:value},autoSchemaVersion:STATUS_SCHEMA,conversationId:cid,conversationIds:[cid],firstConversationAt:earliest(previous?.firstConversationAt,firstMessageAt),updatedAt:Date.now()});
+      next=mergeJob(previous,{id:jid,account,companyId,title:detail.title||(!previous?.detailTitle&&row.jobTitle)||previous?.title||'待识别 JD',detailTitle:!!detail.title||!!previous?.detailTitle,detailCompany:!!detail.companyName||!!previous?.detailCompany,url:jobLink(jobToken,origin,previous?.url),source:jobSource(jobToken),salary:detail.salary||previous?.salary||'',location:detail.location||previous?.location||'',experience:detail.experience||previous?.experience||'',degree:detail.degree||previous?.degree||'',autoContributions:{...previous?.autoContributions,[cid]:value},autoSchemaVersion:STATUS_SCHEMA,conversationId:cid,conversationIds:[cid],firstConversationAt:earliest(previous?.firstConversationAt,firstMessageAt),updatedAt:Date.now()});
+      observeJobClosure(next,detail.jobClosed);
       const pending=await get('jobs',pendingId);if(pending&&pendingId!==jid){
         next.firstConversationAt=earliest(next.firstConversationAt,pending.firstConversationAt);
         const conflicts=[...(Array.isArray(next.noteConflicts)?next.noteConflicts:[])];
@@ -402,7 +515,7 @@ async function ingestBatch(account: string,items: ExternalRecord[],selectedId?: 
     if(storedHistory)delete storedHistory.complete;
     const storedRow=storedPrevious?.deleted||company?.deleted?{...row,jobId:'',jobTitle:''}:row;
     put('conversations',{...prev,...storedRow,id:cid,account,companyId:company?.deleted?'':jid?companyId:(prev?.companyId||companyId),jobIds:jid&&!company?.deleted?jobIds:(prev?.jobIds||[]),firstMessageAt,history:storedHistory,updatedAt:Date.now()});
-    if(row.id===selectedId||items.length===1)summary={companyName:detail.companyName||((await get('companies',companyId))?.name)||companyName,jobTitle:next?.title||row.jobTitle||'待识别 JD',status:next?.status||'unknown',manual:!!next?.manual};
+    if(row.id===selectedId||items.length===1)summary={companyName:company?.zhaopinFullName?name:detail.companyName||((await get('companies',companyId))?.name)||companyName,jobTitle:next?.title||row.jobTitle||'待识别 JD',status:next?.status||'unknown',manual:!!next?.manual};
   }
   await commit(changes);return summary;
 }
@@ -558,7 +671,7 @@ async function data(account: string,includeHidden=false): Promise<ExternalRecord
   ]);
   const shown=includeHidden?jobs.filter(job=>!job.deleted):visibleJobs(jobs,conversations);
   const referenced=new Set([...shown,...conversations].map(row=>row.companyId).filter(Boolean));
-  const shownCompanies=companies.filter(company=>!company.deleted&&(company.favorite===true||referenced.has(company.id)||typeof company.note==='string'&&company.note.length>0));
+  const shownCompanies=companies.filter(company=>!company.deleted&&(company.mergedInto?includeHidden&&referenced.has(company.mergedInto):company.favorite===true||referenced.has(company.id)||typeof company.note==='string'&&company.note.length>0));
   return {account,accounts,settings:{},sync,companies:shownCompanies,jobs:shown,conversations,events};
 }
 function jobsWithStatusTimes(jobs: JobRecord[], events: ExternalRecord[]): JobRecord[] {
@@ -587,7 +700,32 @@ function jobsWithStatusTimes(jobs: JobRecord[], events: ExternalRecord[]): JobRe
     return {...job, statusAt, statusActivityAt};
   });
 }
-async function bossTab(account: string){const tabs=await chrome.tabs.query({url:SITE_ORIGINS.map(origin=>origin+'/web/geek/chat*')});const group=await accountSource(account);for(const tab of tabs){if(!tabAccounts.has(tab.id)&&sourceGroup(tab.url)===group){try{const r=await chrome.tabs.sendMessage(tab.id!,{type:'ACCOUNT_INFO'});if(r?.account===account)tabAccounts.set(tab.id,r.account);}catch{}}}const matching=tabs.filter(t=>tabAccounts.get(t.id)===account&&(!t.url||sourceGroup(t.url)===group));if(!matching.length)throw new Error('没有与该账号匹配的 BOSS 聊天页，请打开并刷新页面');return matching.find(t=>t.active)||matching[matching.length-1];}
+async function chatTab(account: string, source?: JobSource) {
+  if(!source){
+    const sources=Object.keys(await platformAccounts(account)) as JobSource[];
+    if(sources.length===1)source=sources[0];
+  }
+  const patterns=[...(source==='zhaopin'?[]:[bossOrigin,...mockOrigins].map(origin=>origin+'/web/geek/chat*')),
+    ...(source==='boss'?[]:[zhaopinAccountOrigin+'/im',zhaopinAccountOrigin+'/im?*',zhaopinAccountOrigin+'/im/',...mockOrigins.map(origin=>origin+'/zhaopin/im*')])];
+  const tabs=await chrome.tabs.query({url:patterns});
+  const group=await accountSource(account);
+  const matching=[];
+  for(const tab of tabs){
+    if(tab.id===undefined||tab.url&&sourceGroup(tab.url)!==group)continue;
+    if(tab.url){
+      const {origin,pathname}=new URL(tab.url);
+      const platform=pageSource(origin,pathname);
+      if(source&&platform!==source||platform==='zhaopin'&&!zhaopinChat(origin,pathname))continue;
+    }
+    if(!tabAccounts.has(tab.id))try{
+      const reply=await chrome.tabs.sendMessage(tab.id,{type:'ACCOUNT_INFO'});
+      if(reply?.account===account)tabAccounts.set(tab.id,account);
+    }catch{}
+    if(tabAccounts.get(tab.id)===account)matching.push(tab);
+  }
+  if(!matching.length)throw new Error('没有与该账号匹配的'+(source==='zhaopin'?'智联消息':source==='boss'?' BOSS 聊天':' BOSS 聊天或智联消息')+'页，请打开并刷新');
+  return matching.find(tab=>tab.active)||matching[matching.length-1];
+}
 function openDashboardTab(windowId: number | undefined, account?: string) {
   const url = new URL(chrome.runtime.getURL('dist/dashboard.html'));
   if (account) url.searchParams.set('account', account);
@@ -596,54 +734,74 @@ function openDashboardTab(windowId: number | undefined, account?: string) {
 
 chrome.action.onClicked.addListener(tab => openDashboardTab(tab?.windowId, tab?.id === undefined ? undefined : tabAccounts.get(tab.id)));
 chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
-  const fromSite=!!sender.tab&&(()=>{const origin=siteOrigin(sender.url);if(!origin)return false;try{const path=new URL(sender.url || '').pathname;return path.startsWith('/web/')||path.startsWith('/job_detail/')||isCompanyJobsPath(path);}catch{return false;}})();
+  const origin=siteOrigin(sender.url);
+  const path=origin?new URL(sender.url!).pathname:'';
+  const platform=origin?pageSource(origin,path):'boss';
+  const fromSite=!!sender.tab&&!!origin&&(platform==='zhaopin'?zhaopinPage(origin,path):path.startsWith('/web/')||path.startsWith('/job_detail/')||isCompanyJobsPath(path));
   const fromUI=sender.url?.startsWith(chrome.runtime.getURL(''));
   (async()=>{
+    if(message.type==='ACCOUNT_CLEARED'&&fromSite){invalidateTab(sender.tab!.id!);return {ok:true};}
     if(message.type==='INGEST'&&fromSite){return serialize(async()=>{
-      const d=message.data;validateIngest(d);
-      if(d.type==='FAVORITES')validateFavorites(d.rows);
+      const d={...message.data};validateIngest(d);
+      if(d.type==='SNAPSHOT'||d.type==='CONVERSATION'){
+        const rows=d.type==='SNAPSHOT'?d.rows:[d.row];
+        if(rows.some((row: ExternalRecord)=>row.id.startsWith('zhaopin:')!==(platform==='zhaopin')||row.jobId&&row.jobId.startsWith('zhaopin:')!==(platform==='zhaopin'))||d.detail?.jobId&&d.detail.jobId.startsWith('zhaopin:')!==(platform==='zhaopin'))throw new Error('职位或会话的来源不匹配');
+      }
+      if(d.type==='FAVORITES')validateFavorites(d.rows,platform);
       if(d.type==='PAGE_CONTEXT')validateJobClosure(d);
-      if(d.type==='PAGE_CONTEXT'&&Object.hasOwn(d,'favorite'))validateFavorites([d]);
+      if(d.type==='PAGE_CONTEXT'&&Object.hasOwn(d,'favorite'))validateFavorites([d],platform);
       if(d.type==='COMPANY_FAVORITES')validateCompanyFavorites(d.rows);
       if(d.type==='PAGE_CONTEXT'&&Object.hasOwn(d,'companyFavorite'))validateCompanyFavorites([{companyName:d.companyName,favorite:d.companyFavorite}]);
-      const task=d.runId||['SYNC_PROGRESS','SYNC_ERROR'].includes(d.type)?await requireRun(d,sender):null;
+      const group=sourceGroup(sender.url)!;
+      const pageAccount=d.account;
+      const isSync=d.runId||['SYNC_PROGRESS','SYNC_ERROR'].includes(d.type);
+      if(isSync)d.account=await meta(identityKey(group,platform,pageAccount),pageAccount);
+      const task=isSync?await requireRun(d,sender):null;
       if(d.type==='CONVERSATION'&&d.history&&(d.history.runId||d.history.continuousFromStart||d.history.serverReportsEnd||d.history.pages)){
         if(!task||!d.requestId||d.history.runId!==d.runId||!Number.isInteger(d.history.pages)||d.history.pages<1)throw new Error('缺少本次采集保存凭据');
       }
-      await registerAccount(d.account,sourceGroup(sender.url)!,d.accountName);
+      d.account=await registerPlatformAccount(pageAccount,group,platform,d.accountName);
       const migratedJobs=await migrateInterviews(d.account);
       await ensureConversationOrder(d.account,migratedJobs);
       tabAccounts.set(sender.tab!.id,d.account);
-      await setMeta('tab-binding:'+sender.tab!.id,{account:d.account,group:sourceGroup(sender.url)});
-      if(d.type==='FAVORITES'){await ingestFavorites(d.account,d.rows,siteOrigin(sender.url)!);return {ok:true,count:d.rows.length};}
-      if(d.type==='COMPANY_FAVORITES'){await ingestCompanyFavorites(d.account,d.rows);return {ok:true,count:d.rows.length};}
+      await setMeta('tab-binding:'+sender.tab!.id,{account:d.account,group,platform});
+      if(platform==='zhaopin'){
+        const rows=d.type==='PAGE_CONTEXT'?[d]:['FAVORITES','COMPANY_FAVORITES','SNAPSHOT'].includes(d.type)?d.rows:d.type==='CONVERSATION'?[d.row,d.detail].filter(Boolean):[];
+        await resolveZhaopinCompanies(d.account,rows);
+      }
+      if(d.type==='FAVORITES'){await ingestFavorites(d.account,d.rows,origin!);return {ok:true,account:d.account,count:d.rows.length};}
+      if(d.type==='COMPANY_FAVORITES'){await ingestCompanyFavorites(d.account,d.rows,platform);return {ok:true,account:d.account,count:d.rows.length};}
       if(d.type==='PAGE_CONTEXT'){
-        if(typeof d.favorite==='boolean')await ingestFavorites(d.account,[d],siteOrigin(sender.url)!);
-        if(typeof d.companyFavorite==='boolean')await ingestCompanyFavorites(d.account,[{companyName:d.companyName,favorite:d.companyFavorite}]);
+        if(typeof d.favorite==='boolean')await ingestFavorites(d.account,[d],origin!);
+        if(typeof d.companyFavorite==='boolean')await ingestCompanyFavorites(d.account,[{companyName:d.companyName,favorite:d.companyFavorite}],platform);
         let job=await op('jobs','get',key(d.account,'job:'+d.jobId));
-        const pageJobId=new URL(sender.url!).pathname.match(/^\/job_detail\/([a-zA-Z0-9_-]{1,150})\.html$/)?.[1];
+        const observedJob=platform==='zhaopin'?validJobToken(d.jobId,platform):path.match(/^\/job_detail\/([a-zA-Z0-9_-]{1,150})\.html$/)?.[1]===d.jobId;
         const title=typeof d.title==='string'&&d.title.length<=200?d.title.trim():'';
-        if(job&&job.account===d.account&&!job.deleted&&pageJobId===d.jobId){
+        if(job&&job.account===d.account&&!job.deleted&&observedJob){
           const next={...job};
           const closureChanged=observeJobClosure(next,d.jobClosed);
           const titleChanged=title&&title!=='待识别 JD'&&(!job.title?.trim()||job.title==='待识别 JD');
           if(titleChanged)Object.assign(next,{title,detailTitle:true});
-          if(closureChanged||titleChanged){job={...next,updatedAt:Date.now()};await op('jobs','put',job);}
+          let conditionsChanged=false;
+          if(platform==='zhaopin')for(const field of ['salary','location','experience','degree']){
+            if(typeof d[field]!=='string'||!d[field]||d[field].length>100||d[field]===job[field])continue;
+            next[field]=d[field];conditionsChanged=true;
+          }
+          if(closureChanged||titleChanged||conditionsChanged){job={...next,updatedAt:Date.now()};await op('jobs','put',job);}
         }
-        const [accountCompanies,accountJobs]=await Promise.all([accountRows('companies',d.account),accountRows('jobs',d.account)]);
-        const companies=accountCompanies.filter(c=>!c.deleted&&c.name===d.companyName);
-        const companyIds=new Set(companies.map(company=>company.id));
-        const jobs=accountJobs.filter(j=>!j.deleted&&companyIds.has(j.companyId));
-        return {ok:true,summary:job?{companyName:d.companyName,jobTitle:job.title,status:job.status,manual:job.manual}:{companyName:d.companyName||'公司待识别',jobTitle:d.title,status:'unknown',manual:false},companyJobCount:jobs.length};
+        const company=typeof d.companyName==='string'?await getCompany(d.account,companyKey(d.account,d.companyName)):undefined;
+        if(company?.name)d.companyName=company.name;
+        const jobs=company&&!company.deleted?(await accountRows('jobs',d.account)).filter(j=>!j.deleted&&j.companyId===company.id):[];
+        return {ok:true,account:d.account,companyName:d.companyName,summary:job?{companyName:d.companyName,jobTitle:job.title,status:job.status,manual:job.manual}:{companyName:d.companyName||'公司待识别',jobTitle:d.title,status:'unknown',manual:false},companyJobCount:jobs.length};
       }
-      if(d.type==='SNAPSHOT'){const summary=await ingestBatch(d.account,d.rows.map((row: ExternalRecord)=>({row})),d.selectedId,siteOrigin(sender.url)!);return {ok:true,summary,count:d.rows.length};}
+      if(d.type==='SNAPSHOT'){const summary=await ingestBatch(d.account,d.rows.map((row: ExternalRecord)=>({row})),d.selectedId,origin!);return {ok:true,account:d.account,companyName:summary?.companyName,summary,count:d.rows.length};}
       if(d.type==='CONVERSATION'){
         const history=task&&d.history?.runId?{...d.history,activityWindow:task.activityWindow}:d.history;
         const messages=d.messages||[];
         if(task?.activityWindow&&messages.some((item: ExternalRecord)=>typeof item.time!=='number'||!withinActivityWindow(item.time,task.activityWindow)))throw new Error('消息时间超出本次采集范围');
-        const summary=await ingestBatch(d.account,[{row:d.row,detail:d.detail||{},messages,history}],d.row.id,siteOrigin(sender.url)!);
+        const summary=await ingestBatch(d.account,[{row:d.row,detail:d.detail||{},messages,history}],d.row.id,origin!);
         if(task)await setMeta(key(d.account,'sync'),{...task,updatedAt:Date.now()});
-        return {ok:true,summary};
+        return {ok:true,account:d.account,summary};
       }
       if(d.type==='SYNC_PROGRESS'){
         await setMeta(key(d.account,'sync'),{...d.sync,runId:task.runId,tabId:task.tabId,activityWindow:task.activityWindow,startedAt:task.startedAt,stopping:!!task.stopping,complete:!task.stopping&&!d.sync.running&&d.sync.complete===true,updatedAt:Date.now()});return {ok:true};
@@ -660,12 +818,12 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
       await ensureConversationOrder(account,allJobs);
       const conversations=await accountRows('conversations',account);
       const visible=visibleJobs(allJobs,conversations),found=allJobs.find(j=>j.id===jobId),job=visible.find(j=>j.id===jobId);
-      const companyId=found?.companyId||(message.companyName?.normalize('NFKC').trim()?companyKey(account,message.companyName):null);
-      const company=companyId?await op('companies','get',companyId):null;
+      const proposedCompany=found?.companyId||(message.companyName?.normalize('NFKC').trim()?companyKey(account,message.companyName):null);
+      const company=proposedCompany?await getCompany(account,proposedCompany):null;
+      const companyId=company?.id||proposedCompany;
       if(company?.deleted)return {ok:true,data:{companyName:message.companyName||'',companyDeleted:true,jobs:[]}};
-      const path=new URL(sender.url!).pathname;
-      const previewPage=/^\/web\/geek\/jobs\/?$/.test(path)||path==='/job_detail/'+message.jobId+'.html'||isCompanyJobsPath(path);
-      const previewJob=message.preview&&previewPage&&jobId&&/^[a-zA-Z0-9_-]{1,150}$/.test(message.jobId)&&companyId&&message.title?.trim()&&message.title.trim().length<=200&&!found?.deleted;
+      const previewPage=platform==='zhaopin'?!zhaopinChat(origin!,path):/^\/web\/geek\/jobs\/?$/.test(path)||path==='/job_detail/'+message.jobId+'.html'||isCompanyJobsPath(path);
+      const previewJob=message.preview&&previewPage&&jobId&&validJobToken(message.jobId,platform)&&companyId&&message.title?.trim()&&message.title.trim().length<=200&&!found?.deleted;
       const related=companyId?visible.filter(j=>j.companyId===companyId):[];
       if(previewJob&&found&&!job)related.push(found);
       const withMessages=new Set<string>();
@@ -683,9 +841,9 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
           job.latestMessage = {text,direction,...(receipt?{receipt}:{})};
         }
       }
-      if(!current&&!found&&(previewJob||(!message.preview&&message.title))){current=jobId;jobs.push({id:jobId,title:message.title,status:previewJob?'awaiting_contact':'unknown',manual:false,current:true,note:'',persisted:false,firstConversationAt:0,...(message.jobClosed===true&&path==='/job_detail/'+message.jobId+'.html'?{jobClosed:true}:{})});}
+      if(!current&&!found&&(previewJob||(!message.preview&&message.title))){current=jobId;jobs.push({id:jobId,title:message.title,status:previewJob?'awaiting_contact':'unknown',manual:false,current:true,note:'',persisted:false,firstConversationAt:0,...(message.jobClosed===true&&(platform==='zhaopin'||path==='/job_detail/'+message.jobId+'.html')?{jobClosed:true}:{})});}
       jobs.sort((a,b)=>{const timeA=a.firstConversationAt||Infinity,timeB=b.firstConversationAt||Infinity;if(timeA!==timeB)return timeA<timeB?-1:1;if(a.id==null)return b.id==null?0:1;if(b.id==null)return -1;return a.id<b.id?-1:a.id>b.id?1:0;});
-      return {ok:true,data:{companyId,companyName:company?.account===account?company!.name:(message.companyName||''),companyNote:company?.account===account?(company!.note??''):'',...(company?.account===account?{companyPersisted:true,...(company?.favorite===true?{companyFavorite:true}:{})}:{}),settings:{},jobs,currentJobId:current}};
+      return {ok:true,data:{companyId,companyName:company?.name||(message.companyName||''),companyNote:company?.note??'',...(Array.isArray(company?.noteConflicts)&&company.noteConflicts.length?{companyNoteConflicts:company.noteConflicts}:{}),...(company?{companyPersisted:true,...(company.favorite===true?{companyFavorite:true}:{})}:{}),settings:{},jobs,currentJobId:current}};
     });
     if(message.type==='DB_GET'&&(fromUI||fromSite))return serialize(async()=>{
       const account=fromSite?(message.account===undefined?tabAccounts.get(sender.tab!.id):message.account):(message.account===undefined?await currentAccount():await resolveAccount(message.account));
@@ -693,6 +851,7 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
       const snapshot=await data(account);
       if(fromUI)snapshot.accountNames=Object.fromEntries(await Promise.all(snapshot.accounts.map(async (id: string)=>[id,await meta(key(id,'accountName'),'')])));
       if(fromUI&&account){
+        snapshot.sources=Object.keys(await platformAccounts(account));
         snapshot.syncIntervalSeconds=syncIntervalSeconds(await meta(key(account,'syncIntervalSeconds'),undefined));
         const activity=new Map<string,Set<number>>();
         const withMessages=new Set<string>();
@@ -758,7 +917,7 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
       return {ok:true};
     });
     if(message.type==='SELECT_ACCOUNT')return serialize(async()=>{if(message.account===undefined)throw new Error('请选择账号');const a=await resolveAccount(message.account);await setMeta('activeAccount',a);return {ok:true};});
-    if(message.type==='EXPORT')return serialize(async()=>{const a=await resolveAccount(message.account);const d=await data(a,true);d.messages=await accountRows('messages',a);const group=await accountSource(a).catch(()=>null);if(group)d.sourceGroup=group;const result=message.jobIds===undefined?d:filterExportData(a,d,message.jobIds);return {ok:true,data:result};});
+    if(message.type==='EXPORT')return serialize(async()=>{const a=await resolveAccount(message.account);const d=await data(a,true);d.messages=await accountRows('messages',a);const group=await accountSource(a).catch(()=>null);if(group)d.sourceGroup=group;const identities=await platformAccounts(a);if(identities.zhaopin)d.platformAccounts=identities;const result=message.jobIds===undefined?d:filterExportData(a,d,message.jobIds);return {ok:true,data:result};});
     if(message.type==='IMPORT')return serialize(()=>importBackup(message.json));
     if(message.type==='SET_STATUS')return serialize(async()=>{const a=await resolveAccount(message.account);if(message.status!=='auto'&&!validStatus(message.status))throw new Error('无效状态');await ensureStatusSchema(a);const j=await op('jobs','get',message.jobId);if(!j||j.account!==a||j.deleted)throw new Error('找不到当前账号的 JD');j.manualStatus=message.status==='auto'?null:message.status;j.manual=!!j.manualStatus;j.status=j.manualStatus||j.autoStatus||'unknown';j.updatedAt=Date.now();await op('jobs','put',j);await addEvent(a,j.id,j.status,'manual',message.status==='auto'?'恢复自动状态':'用户修订');return {ok:true};});
     if(['SYNC','STOP_SYNC'].includes(message.type)){
@@ -769,7 +928,8 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
       const activityWindow=message.type==='SYNC'?message.activityWindow??null:null;
       if(activityWindow!==null&&!validActivityWindow(activityWindow))throw new Error('无效采集日期范围');
       if(message.type==='SYNC'){
-        const tab=await bossTab(account);
+        if(message.source!==undefined&&message.source!=='boss'&&message.source!=='zhaopin')throw new Error('无效采集来源');
+        const tab=await chatTab(account,message.source);
         task=await serialize(async()=>{
           const previous=await syncTask(account);
           if(previous.running)throw new Error('该账号正在采集中');
@@ -788,7 +948,7 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
       }
       try{
         const response=await chrome.tabs.sendMessage(task.tabId,{type:message.type,account,runId:task.runId,...(intervalSeconds===undefined?{}:{intervalSeconds,...(activityWindow?{activityWindow}:{})})});
-        if(!response?.ok)throw new Error(response?.error||'网页未响应，请刷新 BOSS 聊天页');
+        if(!response?.ok)throw new Error(response?.error||'网页未响应，请刷新聊天页');
         return {...response,runId:task.runId};
       }catch(error: any){
         await serialize(async()=>{

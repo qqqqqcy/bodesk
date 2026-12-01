@@ -33,6 +33,7 @@ const listeners = new Set<() => void>();
 const drafts = new Map<string, Draft>();
 const pending = new Map<string, {timer: ReturnType<typeof setTimeout>; resolve: (value: unknown) => void}>();
 let lastAccount: string | null = null;
+let lastPageAccount: string | null = null;
 let renderVersion = 0;
 let widget: HTMLElement | null = null;
 let editorTrigger: HTMLElement | null = null;
@@ -303,7 +304,7 @@ function DeleteLayer({name, company, editor, message, draftKeys}: {name: string;
   }
   return <dialog className="bh-layer bh-delete-dialog" ref={showEditorDialog} aria-labelledby={headingId} onCancel={event => {event.preventDefault(); close();}}>
     <h3 id={headingId}>删除「{name}」的{company ? '公司' : '职位'}记录？</h3>
-    <p>{company ? '将清除这家公司的本地备注及旗下所有 JD 的备注和状态。' : '将清除此 JD 的本地备注和状态。'}后续采集会跳过{company ? '这家公司' : '此 JD'}。已有聊天和 BOSS 上的收藏会保留。</p>
+    <p>{company ? '将清除这家公司的本地备注及旗下所有 JD 的备注和状态。' : '将清除此 JD 的本地备注和状态。'}后续采集会跳过{company ? '这家公司' : '此 JD'}。已有聊天和平台收藏会保留。</p>
     {error && <p className="bh-status-error" role="alert">{error}</p>}
     <div className="bh-editor-actions">
       <button className="bh-cancel" type="button" autoFocus disabled={saving} onClick={close}>取消</button>
@@ -409,6 +410,7 @@ function Widget() {
     </div>
     <div id="boss-local-helper-widget-body" className="bh-widget-body" hidden={collapsed}>
       {context && !!data?.companyNote && <div className="bh-company-notes" role="group" aria-label="公司备注"><p className="bh-note-text">{data.companyNote}</p></div>}
+      {!!data?.companyNoteConflicts?.length && <details className="bh-note-history"><summary>合并前的公司备注</summary>{data.companyNoteConflicts.map((note, index) => <p className="bh-note-text" key={index}>{note.text}</p>)}</details>}
       {editor === key && <NoteEditor key={key + ':' + session} kind="company-note" id={companyId} title={companyName} />}
       {context && editor === deleteKey && <DeleteLayer name={companyName} company editor={deleteKey} message={{type: 'DELETE_COMPANY', account: context.account, companyId, expectedNote: data?.companyNote || ''}} draftKeys={[key, ...(data?.jobs || []).map(job => editorKey('job-note', job.id))]} />}
       <div ref={records} className="bh-records">
@@ -464,16 +466,26 @@ window.addEventListener('message', async event => {
   const data = event.data.data;
   if (!data || typeof data !== 'object') return;
   if (data.type === 'COMMAND_RESULT') {const command = pending.get(data.commandId); if (command) {clearTimeout(command.timer); pending.delete(data.commandId); command.resolve(data);} return;}
+  if (data.type === 'ACCOUNT_CLEARED') {
+    lastAccount = null;
+    lastPageAccount = null;
+    chooseContext({type: 'SNAPSHOT', rows: []});
+    await chrome.runtime.sendMessage({type: 'ACCOUNT_CLEARED'}).catch(() => {});
+    return;
+  }
   if (!['SNAPSHOT', 'CONVERSATION', 'SYNC_PROGRESS', 'SYNC_ERROR', 'PAGE_CONTEXT', 'FAVORITES', 'COMPANY_FAVORITES'].includes(data.type)) return;
-  if (typeof data.account === 'string') lastAccount = data.account;
-  chooseContext(data);
   try {
     const result = await chrome.runtime.sendMessage({type: 'INGEST', data});
     if (data.requestId) post({type: 'INGEST_ACK', requestId: data.requestId, account: data.account, runId: data.runId, ok: result?.ok === true, error: result?.error || (!result?.ok ? '本地数据库更新失败' : undefined)});
     if (!document.body) return;
     ensureWidget();
     if (!result?.ok) {showNotice(result?.error || '本地数据库更新失败'); return;}
-    if (view.context?.account === data.account && ['SNAPSHOT', 'CONVERSATION', 'PAGE_CONTEXT', 'FAVORITES', 'COMPANY_FAVORITES'].includes(data.type)) await refreshWidget();
+    const account = result.account || data.account;
+    if (typeof account === 'string') {lastAccount = account; lastPageAccount = data.account;}
+    const rows = result.companyName && data.type === 'SNAPSHOT'
+      ? data.rows.map((row: ExternalRecord) => row.id === data.selectedId ? {...row,companyName:result.companyName} : row) : data.rows;
+    chooseContext({...data,account,companyName:result.companyName||data.companyName,rows});
+    if (view.context?.account === account && ['SNAPSHOT', 'CONVERSATION', 'PAGE_CONTEXT', 'FAVORITES', 'COMPANY_FAVORITES'].includes(data.type)) await refreshWidget();
   } catch {
     if (data.requestId) post({type: 'INGEST_ACK', requestId: data.requestId, account: data.account, runId: data.runId, ok: false, error: '扩展连接中断，请刷新页面'});
     showNotice('扩展连接中断，请刷新页面');
@@ -493,7 +505,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   const commandId = crypto.randomUUID();
   const timer = setTimeout(() => {pending.delete(commandId); sendResponse({ok: false, error: '网页未响应，请确认聊天页已加载并刷新'});}, 12000);
   pending.set(commandId, {timer, resolve: sendResponse});
-  post({type: message.type, commandId, account: message.account, runId: message.runId, ...(message.type === 'SYNC' ? {intervalSeconds: message.intervalSeconds, activityWindow: message.activityWindow} : {})});
+  post({type: message.type, commandId, account: message.account === lastAccount ? lastPageAccount : message.account, runId: message.runId, ...(message.type === 'SYNC' ? {intervalSeconds: message.intervalSeconds, activityWindow: message.activityWindow} : {})});
   return true;
 });
 document.addEventListener('visibilitychange', () => {if (!document.hidden && view.context && !view.editor) void refreshWidget();});

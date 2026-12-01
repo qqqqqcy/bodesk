@@ -11,6 +11,8 @@ import {Icon} from './icon.tsx';
 import {backupText} from './backup.ts';
 import type {DatabaseSnapshot, ExternalRecord} from './types.ts';
 import {syncInterval, syncIntervalSeconds} from './sync-interval.ts';
+import {sourceLabels} from './sites.ts';
+import type {JobSource} from './sites.ts';
 import './typography.css';
 import '../dashboard.css';
 
@@ -29,6 +31,8 @@ function formatTime(value: unknown) {
 const names: Record<string, string> = {running: '运行中', complete: '本次采集完成', processed: '已处理会话', total: '总会话数', failed: '失败数', updatedAt: '更新时间', startedAt: '开始时间', finishedAt: '结束时间', coverage: '覆盖范围', message: '说明', runId: '任务标识'};
 
 function Dashboard() {
+  const [rangePreview, setRangePreview] = useState<{edge: 'start' | 'end'; value: number} | null>(null);
+  const [preferredSyncSource, setPreferredSyncSource] = useState<JobSource>('boss');
   const [db, setDb] = useState<DatabaseSnapshot | null>(null);
   const board = useBoardPreferences();
   const importInput = useRef<HTMLInputElement>(null);
@@ -103,7 +107,9 @@ function Dashboard() {
     await action(async () => {
       if (intervalWrite.current && !await intervalWrite.current) return;
       state.current.syncRequested = true; setSyncRequested(true); notify('');
-      try {await request({type: 'SYNC', activityWindow: boardActivityWindow(board.preferences, Date.now())}); await load(); if (!state.current.stopping) notify('');}
+      const sources = state.current.db?.sources;
+      const source = sources?.includes(preferredSyncSource) ? preferredSyncSource : sources?.[0];
+      try {await request({type: 'SYNC', activityWindow: boardActivityWindow(visibleRange, Date.now()), ...(source ? {source} : {})}); await load(); if (!state.current.stopping) notify('');}
       finally {state.current.syncRequested = false; setSyncRequested(false);}
     });
   }
@@ -184,7 +190,7 @@ function Dashboard() {
       return;
     }
     const currentNow = Date.now();
-    const currentWindow = boardActivityWindow(board.preferences, currentNow);
+    const currentWindow = boardActivityWindow(visibleRange, currentNow);
     const jobsToExport = filterBoardJobs(allBoardJobs, board.preferences.filters, currentWindow);
     if (!jobsToExport.length) {
       notify('当前筛选下暂无可导出的 JD', true);
@@ -194,7 +200,7 @@ function Dashboard() {
       const markdown = formatBoardMarkdown({
         jobs: jobsToExport,
         totalCount: totalJobCount,
-        preferences: board.preferences,
+        preferences: visibleRange,
         now: currentNow,
         accountName: db?.account ? db.accountNames[db.account] : undefined,
       });
@@ -301,7 +307,8 @@ function Dashboard() {
     };
   }, []);
   const now = Date.now();
-  const activityWindow = boardActivityWindow(board.preferences, now);
+  const visibleRange = rangePreview ? {...board.preferences, [rangePreview.edge === 'start' ? 'range' : 'rangeEnd']: rangePreview.value} : board.preferences;
+  const activityWindow = boardActivityWindow(visibleRange, now);
   const allBoardJobs = useMemo(() => buildBoardJobs(db), [db]);
   const filteredBoardJobs = useFilteredBoardJobs(allBoardJobs, board.preferences.filters, activityWindow);
   const totalJobCount = allBoardJobs.length;
@@ -382,8 +389,11 @@ function Dashboard() {
       </p>
       <section className="coverage" aria-label="采集" id="sync-panel">
         <div className="sync-toolbar">
-          <ActivityRange start={board.preferences.range} end={board.preferences.rangeEnd} now={now} onChange={board.updateRange} />
+          <ActivityRange start={board.preferences.range} end={board.preferences.rangeEnd} now={now} onChange={board.updateRange}
+            onPreview={preview => setRangePreview(current => current?.edge === preview?.edge && current?.value === preview?.value ? current : preview)} />
           <div className="sync-actions">
+            {(db?.sources?.length ?? 0) > 1 && <DashboardSelect label="采集来源" value={preferredSyncSource} disabled={busy || collecting || stopping}
+              options={db!.sources!.map(value => ({value, label: sourceLabels[value]}))} onChange={value => setPreferredSyncSource(value as JobSource)} />}
             <button id="sync" className="button primary" type="button" aria-busy={collecting} disabled={busy || stopping || !db?.account || collecting} onClick={() => void sync()}>
               {collecting ? <><span className="bh-spinner"><Icon icon={Loader} /></span>采集中</> : activityWindow ? '采集所选范围' : '采集全部已加载会话'}
             </button>
@@ -422,7 +432,7 @@ function Dashboard() {
           </div>
         </div>
       </section>
-      <JobBoard key={db?.account} snapshot={db} busy={busy} onSave={saveBoardEdit} shownJobs={filteredBoardJobs} total={totalJobCount} now={now} board={board} />
+      <JobBoard key={db?.account} snapshot={db} busy={busy} onSave={saveBoardEdit} shownJobs={filteredBoardJobs} total={totalJobCount} now={now} board={{...board, preferences: visibleRange}} />
       {pasteImportOpen && <PasteImportDialog onImport={importPastedJson} onClose={() => setPasteImportOpen(false)} />}
     </main>
   </div>;

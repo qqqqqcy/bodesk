@@ -14,6 +14,13 @@ import {MessageReceipt, messageSenders} from './message-receipt.tsx';
 import {DashboardSelect} from './dashboard-select.tsx';
 import {withinActivityWindow} from './activity-window.ts';
 import type {ActivityWindow} from './activity-window.ts';
+import {jobSource, sourceLabels} from './sites.ts';
+import type {JobSource} from './sites.ts';
+
+const sourceIcons = {
+  boss: '../assets/boss-favicon.ico',
+  zhaopin: '../assets/zhaopin-favicon.ico',
+};
 
 const statusOrder = new Map([
   'passed', 'interviewing', 'failed', 'resume_viewed', 'resume_sent', 'resume_applied', 'resume_event',
@@ -25,8 +32,10 @@ export interface BoardJob {
   id: string;
   title: string;
   company: string;
+  source: JobSource;
   companyId: string;
   companyNote: string;
+  companyNoteConflicts?: string[];
   companyFavorite: boolean;
   favorite: boolean;
   jobClosed: boolean;
@@ -51,6 +60,10 @@ export type BoardColumn = 'status' | 'company' | 'favorite';
 export const boardColumnLabels: Record<BoardColumn, string> = {status: columnLabels.status, company: columnLabels.company, favorite: columnLabels.favorite};
 const boardColumnOptions = [{value: 'status', label: columnLabels.status}, {value: 'company', label: columnLabels.company}, {value: 'favorite', label: columnLabels.favorite}] as const;
 const isBoardColumn = (value: unknown): value is BoardColumn => value === 'status' || value === 'company' || value === 'favorite';
+const filterColumnOptions = [...boardColumnOptions, {value: 'source', label: '来源'}] as const;
+const sourceFilterOptions = [{value: '', label: '选择平台'}, {value: 'boss', label: sourceLabels.boss}, {value: 'zhaopin', label: sourceLabels.zhaopin}] as const;
+type SourceFilterValue = (typeof sourceFilterOptions)[number]['value'];
+const isSourceFilterValue = (value: unknown): value is SourceFilterValue => value === '' || value === 'boss' || value === 'zhaopin';
 
 type FavoriteGroup = 'job' | 'company' | 'none';
 const favoriteGroupLabels: Record<FavoriteGroup, string> = {job: '已收藏职位', company: '已收藏公司', none: '未收藏'};
@@ -68,8 +81,9 @@ const isFavoriteFilterValue = (value: unknown): value is FavoriteFilterValue =>
 const filterOperators = {contains: '包含', excludes: '不包含', equals: '等于', differs: '不等于', empty: '为空', filled: '不为空'};
 type FilterOperator = keyof typeof filterOperators;
 const operatorOptions = (Object.keys(filterOperators) as FilterOperator[]).map(value => ({value, label: filterOperators[value]}));
-const favoriteOperatorOptions = [{value: 'equals', label: filterOperators.equals}, {value: 'differs', label: filterOperators.differs}] as const;
-export interface BoardFilter {column: BoardColumn; operator: FilterOperator; value: string}
+const discreteOperatorOptions = [{value: 'equals', label: filterOperators.equals}, {value: 'differs', label: filterOperators.differs}] as const;
+const isDiscreteOperator = (operator: unknown) => operator === 'equals' || operator === 'differs';
+export interface BoardFilter {column: BoardColumn | 'source'; operator: FilterOperator; value: string}
 const emptyFilter: BoardFilter = {column: 'status', operator: 'contains', value: ''};
 
 export interface BoardPreferences {
@@ -99,8 +113,10 @@ function readPreferences(fallback = defaultPreferences): BoardPreferences {
       collapsed: Array.isArray(collapsed) ? collapsed.filter(value => typeof value === 'string') : fallback.collapsed,
       groupBy: isBoardColumn(groupBy) ? groupBy : fallback.groupBy,
       filters: Array.isArray(filters) ? filters.filter(filter => {
-        if (!filter || !isBoardColumn(filter.column) || typeof filter.value !== 'string') return false;
-        if (filter.column === 'favorite') return (filter.operator === 'equals' || filter.operator === 'differs') && isFavoriteFilterValue(filter.value);
+        if (!filter || typeof filter.value !== 'string') return false;
+        if (filter.column === 'source') return isDiscreteOperator(filter.operator) && isSourceFilterValue(filter.value);
+        if (!isBoardColumn(filter.column)) return false;
+        if (filter.column === 'favorite') return isDiscreteOperator(filter.operator) && isFavoriteFilterValue(filter.value);
         return Object.hasOwn(filterOperators, filter.operator);
       }) : fallback.filters,
     };
@@ -147,7 +163,9 @@ export function useBoardPreferences() {
   return {preferences, updateRange, savePreferences};
 }
 
-export function ActivityRange({start, end, now, onChange}: {start: number; end: number; now: number; onChange: (edge: 'start' | 'end', value: number) => void}) {
+type RangePreview = {edge: 'start' | 'end'; value: number};
+
+export function ActivityRange({start, end, now, onChange, onPreview}: {start: number; end: number; now: number; onChange: (edge: 'start' | 'end', value: number) => void; onPreview: (preview: RangePreview | null) => void}) {
   const rail = useRef<HTMLDivElement>(null);
   const startInput = useRef<HTMLInputElement>(null);
   const endInput = useRef<HTMLInputElement>(null);
@@ -174,6 +192,12 @@ export function ActivityRange({start, end, now, onChange}: {start: number; end: 
       : Math.min(start, allTime - 1, Math.max(today, position));
   }
 
+  function previewDrag(active: NonNullable<typeof drag.current>) {
+    const position = dragPosition(active);
+    setDraft({edge: active.edge, position});
+    onPreview({edge: active.edge, value: Math.round(position)});
+  }
+
   function beginDrag(event: PointerEvent<HTMLDivElement>) {
     if (!event.isPrimary || event.button !== 0 || !rail.current) return;
     const {left, width} = rail.current.getBoundingClientRect();
@@ -190,7 +214,7 @@ export function ActivityRange({start, end, now, onChange}: {start: number; end: 
     (edge === 'start' ? startInput : endInput).current?.focus({preventScroll: true});
     setPointerFocus(true);
     event.currentTarget.setPointerCapture(event.pointerId);
-    setDraft({edge, position: dragPosition(active)});
+    previewDrag(active);
   }
 
   function moveDrag(event: PointerEvent<HTMLDivElement>) {
@@ -200,7 +224,7 @@ export function ActivityRange({start, end, now, onChange}: {start: number; end: 
     if (frame.current !== null) return;
     frame.current = requestAnimationFrame(() => {
       frame.current = null;
-      setDraft({edge: active.edge, position: dragPosition(active)});
+      previewDrag(active);
     });
   }
 
@@ -211,6 +235,7 @@ export function ActivityRange({start, end, now, onChange}: {start: number; end: 
     frame.current = null;
     drag.current = null;
     setDraft(null);
+    onPreview(null);
     if (commit) {
       active.clientX = event.clientX;
       onChange(active.edge, Math.round(dragPosition(active)));
@@ -279,6 +304,7 @@ function NoteButton({label, name, note, onClick, disabled}: {label: string; name
 }
 
 function matchesBoardFilter(job: BoardJob, filter: BoardFilter) {
+  if (filter.column === 'source') return !filter.value || (filter.operator === 'differs' ? job.source !== filter.value : job.source === filter.value);
   if (filter.column === 'favorite') {
     const matched = filter.value === 'job' ? job.favorite
       : filter.value === 'company' ? job.companyFavorite
@@ -308,17 +334,19 @@ function BoardFilters({filters, onChange}: {filters: BoardFilter[]; onChange: (f
     <span id="board-filters-label">筛选</span>
     <div className="board-filter-fields" role="group" aria-labelledby="board-filters-label">
       {rows.map((filter, index) => <div className="board-filter-row" key={index}>
-        <DashboardSelect label={'第 ' + (index + 1) + ' 条的筛选列'} value={filter.column} options={boardColumnOptions}
-          onChange={column => update(index, column === 'favorite'
-            ? {column, operator: filter.operator === 'differs' ? 'differs' : 'equals', value: 'any'}
-            : {column, operator: filter.column === 'favorite' ? 'contains' : filter.operator, value: ''})} />
-        {filter.column === 'favorite' ? <>
+        <DashboardSelect label={'第 ' + (index + 1) + ' 条的筛选列'} value={filter.column} options={filterColumnOptions}
+          onChange={column => update(index, column === 'favorite' || column === 'source'
+            ? {column, operator: filter.operator === 'differs' ? 'differs' : 'equals', value: column === 'favorite' ? 'any' : ''}
+            : {column, operator: filter.column === 'favorite' || filter.column === 'source' ? 'contains' : filter.operator, value: ''})} />
+        {filter.column === 'favorite' || filter.column === 'source' ? <>
           <DashboardSelect label={'第 ' + (index + 1) + ' 条的条件'}
-            value={filter.operator === 'differs' ? 'differs' : 'equals'} options={favoriteOperatorOptions}
+            value={filter.operator === 'differs' ? 'differs' : 'equals'} options={discreteOperatorOptions}
             onChange={operator => update(index, {operator})} />
-          <DashboardSelect label={'第 ' + (index + 1) + ' 条的值'}
+          {filter.column === 'source' ? <DashboardSelect label={'第 ' + (index + 1) + ' 条的值'}
+            value={isSourceFilterValue(filter.value) ? filter.value : ''} options={sourceFilterOptions}
+            onChange={value => update(index, {value})} /> : <DashboardSelect label={'第 ' + (index + 1) + ' 条的值'}
             value={isFavoriteFilterValue(filter.value) ? filter.value : 'any'} options={favoriteFilterOptions}
-            onChange={value => update(index, {value})} />
+            onChange={value => update(index, {value})} />}
         </> : <>
           <DashboardSelect label={'第 ' + (index + 1) + ' 条的条件'} value={filter.operator} options={operatorOptions}
             onChange={operator => update(index, {operator})} />
@@ -346,7 +374,7 @@ const boardColumns = (edit: (target: BoardEdit) => void, busy: boolean, today: n
         : <span className="board-job-title" title={job.title}>{job.title}</span>;
       return <div className="board-cell-actions">
         <div className="board-job-name">
-          <div className="board-name">{title}{job.favorite && <FavoriteMark kind="job" />}</div>
+          <div className="board-name"><img className="board-source-icon" src={sourceIcons[job.source]} alt={sourceLabels[job.source]} title={sourceLabels[job.source]} width={16} height={16} />{title}{job.favorite && <FavoriteMark kind="job" />}</div>
           {job.jobClosed && <span className="board-job-closed" title={job.jobClosedObservedAt ? '发现关闭于 ' + dateFormat.format(job.jobClosedObservedAt) : undefined}>职位已关闭</span>}
         </div>
         <button className="board-edit-trigger board-job-delete" type="button"
@@ -360,7 +388,7 @@ const boardColumns = (edit: (target: BoardEdit) => void, busy: boolean, today: n
   {
     accessorKey: 'company', header: columnLabels.company,
     cell: ({row}) => {
-      const {company, companyId, companyNote, companyFavorite} = row.original;
+      const {company, companyId, companyNote, companyFavorite, companyNoteConflicts} = row.original;
       return <>
         <div className="board-cell-actions">
           <span className="board-name">{company}{companyFavorite && <FavoriteMark kind="company" />}</span>
@@ -368,6 +396,7 @@ const boardColumns = (edit: (target: BoardEdit) => void, busy: boolean, today: n
             onClick={() => edit({kind: 'company-note', id: companyId, name: company, note: companyNote})} />}
         </div>
         {companyNote && <NotePreview note={companyNote} />}
+        {!!companyNoteConflicts?.length && <details><summary>合并前的公司备注</summary>{companyNoteConflicts.map(note => <NotePreview key={note} note={note} />)}</details>}
       </>;
     },
   },
@@ -458,8 +487,10 @@ export function buildBoardJobs(snapshot: DatabaseSnapshot | null): BoardJob[] {
       id: job.id,
       title: stringValue(job.title) || '待识别 JD',
       company: stringValue(company?.name) || stringValue(job.companyName) || '公司待识别',
+      source: job.source === 'zhaopin' || job.source === 'boss' ? job.source : jobSource(job.id.split(':job:')[1], job.url),
       companyId: company ? company.id : '',
       companyNote: noteValue(company?.note),
+      ...(Array.isArray(company?.noteConflicts) ? {companyNoteConflicts: company.noteConflicts.map((entry: ExternalRecord) => noteValue(entry?.text)).filter(Boolean)} : {}),
       companyFavorite: company?.favorite === true,
       favorite: job.favorite === true,
       jobClosed: job.jobClosed === true,
@@ -508,6 +539,7 @@ export interface BoardJobGroup {
 export function describeBoardFilters(filters: BoardFilter[]): string[] {
   const favoriteLabels = new Map<string, string>(favoriteFilterOptions.map(option => [option.value, option.label]));
   return filters.flatMap(filter => {
+    if (filter.column === 'source') return isSourceFilterValue(filter.value) && filter.value !== '' ? ['来源 ' + filterOperators[filter.operator] + '「' + sourceLabels[filter.value] + '」'] : [];
     const column = boardColumnLabels[filter.column];
     if (filter.column === 'favorite') {
       const operator = filter.operator === 'differs' ? filterOperators.differs : filterOperators.equals;
